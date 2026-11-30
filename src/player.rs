@@ -5,7 +5,9 @@ use crate::rpc::Client as DiscordIpcClient;
 use crate::worker::{Loaded, Loader};
 use anyhow::{Context, Result, bail, ensure};
 use discord_rich_presence::DiscordIpc;
-use rodio::{Decoder, OutputStream, OutputStreamBuilder, Sink, Source};
+use rodio::{
+    cpal::traits::HostTrait, Decoder, DeviceTrait, OutputStream, OutputStreamBuilder, Sink, Source,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -156,6 +158,8 @@ struct Player {
     api: Api,
     state: Snapshot,
     stream: Option<OutputStream>,
+    output_device: Option<String>,
+    last_device_check: Option<Instant>,
     sink: Option<Sink>,
     discord: Option<DiscordIpcClient>,
     last_rpc_attempt: Option<Instant>,
@@ -239,6 +243,8 @@ impl Player {
                 ..Snapshot::default()
             },
             stream: None,
+            output_device: None,
+            last_device_check: None,
             sink: None,
             discord: None,
             last_rpc_attempt: None,
@@ -318,10 +324,18 @@ impl Player {
     where
         S: Source<Item = f32> + Send + 'static,
     {
-        if self.stream.is_none() {
+        let device = rodio::cpal::default_host()
+            .default_output_device()
+            .map(|device| device.name().unwrap_or_default());
+        if self.stream.is_none() || device != self.output_device {
+            self.stream = None;
             match OutputStreamBuilder::open_default_stream() {
-                Ok(stream) => self.stream = Some(stream),
+                Ok(stream) => {
+                    self.stream = Some(stream);
+                    self.output_device = device;
+                }
                 Err(error) => {
+                    self.output_device = None;
                     return self.fail(format!("Устройство вывода недоступно: {error}"));
                 }
             }
@@ -679,6 +693,36 @@ impl Player {
             self.request_wave();
         }
         let mut changed = false;
+        if self.stream.is_some()
+            && self.sink.is_some()
+            && self
+                .last_device_check
+                .is_none_or(|t| t.elapsed() >= Duration::from_millis(700))
+        {
+            self.last_device_check = Some(Instant::now());
+            let device = rodio::cpal::default_host()
+                .default_output_device()
+                .map(|device| device.name().unwrap_or_default());
+            if device != self.output_device {
+                let position = self
+                    .sink
+                    .as_ref()
+                    .map(|sink| sink.get_pos().as_secs_f64())
+                    .unwrap_or(0.0);
+                let track = self.state.track.clone();
+                let index = self.state.index;
+                let autoplay = self.state.playing;
+                self.sink = None;
+                self.stream = None;
+                self.output_device = None;
+                if let Some(track) = track {
+                    self.play_audio(&track, index);
+                    self.resume_position = Some(position);
+                    self.autoplay = autoplay;
+                    changed = true;
+                }
+            }
+        }
         for loaded in self.loader.poll() {
             if loaded.generation() != self.generation {
                 continue;
@@ -836,6 +880,7 @@ impl Player {
                 self.autoplay = false;
                 self.sink = None;
                 self.stream = None;
+                self.output_device = None;
                 self.state.track = None;
                 self.state.queue = Arc::default();
                 self.state.index = None;
@@ -1069,6 +1114,7 @@ impl Player {
                 self.loader.cancel();
                 self.sink = None;
                 self.stream = None;
+                self.output_device = None;
                 self.state.playing = false;
                 self.state.loading = false;
                 self.clear_rpc();
