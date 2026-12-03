@@ -6,7 +6,7 @@ use crate::worker::{Loaded, Loader};
 use anyhow::{Context, Result, bail, ensure};
 use discord_rich_presence::DiscordIpc;
 use rodio::{
-    cpal::traits::HostTrait, Decoder, DeviceTrait, OutputStream, OutputStreamBuilder, Sink, Source,
+    Decoder, DeviceTrait, OutputStream, OutputStreamBuilder, Sink, Source, cpal::traits::HostTrait,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -75,6 +75,12 @@ pub struct Snapshot {
     #[serde(default)]
     pub rpc_settings: crate::preferences::RpcSettings,
     pub lossless: bool,
+    #[serde(skip, default)]
+    pub(crate) uncensored: crate::uncensored::Settings,
+    #[serde(skip, default)]
+    pub(crate) uncensored_count: Option<usize>,
+    #[serde(skip, default)]
+    pub(crate) audio_peak: f32,
     pub error: String,
 }
 
@@ -117,8 +123,14 @@ pub fn start(
         publish(&player);
         wake_ui();
         loop {
+            if player.poll_catalog() {
+                publish(&player);
+                wake_ui();
+            }
             let wait = if player.state.loading {
                 30
+            } else if player.catalog_refresh.is_some() {
+                100
             } else if player.state.playing {
                 120
             } else {
@@ -129,6 +141,10 @@ pub fn start(
                 .map_or_else(|_| rx.recv_timeout(Duration::from_millis(wait)), Ok)
             {
                 Ok(job) => {
+                    if job.name == "uncensored_refresh" {
+                        player.refresh_catalog(job);
+                        continue;
+                    }
                     if player.forward(&job) {
                         continue;
                     }
@@ -155,6 +171,10 @@ pub fn start(
 }
 
 struct Player {
+    catalog_refresh: Option<(
+        Receiver<Result<crate::uncensored::Catalog>>,
+        mpsc::Sender<Reply>,
+    )>,
     api: Api,
     state: Snapshot,
     stream: Option<OutputStream>,
@@ -198,6 +218,7 @@ struct WaveHistory {
 impl Player {
     fn new() -> Result<Self> {
         let api = Api::new()?;
+        let uncensored = crate::uncensored::Settings::load();
         let (feedback, events) = mpsc::sync_channel::<(Api, String, Value)>(24);
         thread::spawn(move || {
             for (api, session, event) in events {
@@ -234,12 +255,14 @@ impl Player {
             }
         });
         Ok(Self {
+            catalog_refresh: None,
             api,
             state: Snapshot {
                 volume: 0.75,
                 repeat: "off".into(),
                 rpc: true,
                 rpc_settings: crate::preferences::RpcSettings::load(),
+                uncensored,
                 ..Snapshot::default()
             },
             stream: None,
@@ -268,6 +291,7 @@ impl Player {
         s.wave_undo = self.wave_history.is_some();
         s.wave_station = self.wave.as_ref().map(|wave| wave.station.clone());
         s.wave_mood = self.wave.as_ref().and_then(|wave| wave.mood.clone());
+        s.audio_peak = self.eq_control.peak();
         if let Some(sink) = &self.sink {
             s.position = sink.get_pos().as_secs_f64();
             s.playing = !sink.is_paused() && !sink.empty();
@@ -343,6 +367,8 @@ impl Player {
         let sink = Sink::connect_new(self.stream.as_ref().unwrap().mixer());
         sink.pause();
         self.eq_control.set_volume(self.state.volume);
+        self.eq_control
+            .set_meter(self.state.uncensored.visual == crate::uncensored::Visual::Pulse);
         sink.append(Equalized::new(audio, self.eq_control.clone()));
         if let Some(position) = self.resume_position.take().filter(|seconds| *seconds > 0.0)
             && let Err(error) = sink.try_seek(Duration::from_secs_f64(position))
@@ -833,6 +859,39 @@ impl Player {
         }
     }
 
+    fn refresh_catalog(&mut self, job: Job) {
+        if self.catalog_refresh.is_some() {
+            let _ = job.reply.send(Err("Проверка уже запущена".into()));
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            let _ = tx.send(crate::uncensored::Catalog::fetch());
+        });
+        self.catalog_refresh = Some((rx, job.reply));
+    }
+
+    fn poll_catalog(&mut self) -> bool {
+        let Some((rx, _)) = &self.catalog_refresh else {
+            return false;
+        };
+        let response = match rx.try_recv() {
+            Ok(response) => response.map_err(|error| error.to_string()),
+            Err(mpsc::TryRecvError::Empty) => return false,
+            Err(mpsc::TryRecvError::Disconnected) => Err("Проверка прервалась".into()),
+        };
+        let (_, reply) = self.catalog_refresh.take().unwrap();
+        let result = response.map(|catalog| {
+            self.state.uncensored_count = Some(catalog.len());
+            if self.state.uncensored.fallback {
+                self.api.uncensored = Some(Arc::new(catalog));
+            }
+            json!({"ok": true})
+        });
+        let _ = reply.send(result);
+        true
+    }
+
     fn command(&mut self, name: &str, a: &Value) -> Result<Value> {
         let track_id = || {
             a["track_id"]
@@ -1110,6 +1169,17 @@ impl Player {
                 self.state.equalizer = settings;
             }
             "lossless" => self.state.lossless = boolean()?,
+            "uncensored_settings" => {
+                let settings: crate::uncensored::Settings = serde_json::from_value(a.clone())?;
+                settings.save()?;
+                self.state.uncensored = settings;
+                self.eq_control
+                    .set_meter(settings.visual == crate::uncensored::Visual::Pulse);
+                if !settings.fallback {
+                    self.api.uncensored = None;
+                    self.state.uncensored_count = None;
+                }
+            }
             "stop" => {
                 self.loader.cancel();
                 self.sink = None;

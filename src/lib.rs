@@ -14,6 +14,7 @@ mod rpc;
 mod software_window;
 pub mod stream;
 pub mod ui;
+mod uncensored;
 #[cfg(windows)]
 pub mod updater;
 mod wave_arc;

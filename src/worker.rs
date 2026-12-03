@@ -92,8 +92,10 @@ impl Loader {
     }
 
     pub fn prefetch(&self, api: &Api, track: &Track, lossless: bool) {
+        let mut api = api.clone();
+        api.uncensored = None;
         let _ = self.prefetches.try_send(Request::Prefetch {
-            api: api.clone(),
+            api,
             track: track.clone(),
             lossless,
         });
