@@ -118,6 +118,7 @@ pub struct Api {
     http: Client,
     token: String,
     uid: Option<u64>,
+    pub(crate) uncensored: Option<Arc<crate::uncensored::Catalog>>,
 }
 
 #[derive(Deserialize)]
@@ -288,6 +289,7 @@ impl Api {
             http: http_client()?,
             token: String::new(),
             uid: None,
+            uncensored: None,
         })
     }
 
@@ -450,7 +452,13 @@ impl Api {
         )?;
         Ok(tracks
             .into_iter()
-            .filter(|track| track.available != Some(false))
+            .filter(|track| {
+                track.available != Some(false)
+                    || self
+                        .uncensored
+                        .as_ref()
+                        .is_some_and(|catalog| catalog.contains(track.id))
+            })
             .collect())
     }
 
@@ -773,8 +781,28 @@ impl Api {
         lossless: bool,
         keep: impl Fn() -> bool + Send + 'static,
     ) -> Result<AudioStream> {
-        let (url, codec) = self.download_url(track, lossless)?;
-        let mut response = self.open_audio(url)?;
+        let native = self
+            .download_url(track, lossless)
+            .and_then(|(url, codec)| Ok((self.open_audio(url)?, codec)));
+        let (mut response, codec) = match native {
+            Ok(stream) => stream,
+            Err(error) => {
+                if self.uid.is_none() || !keep() {
+                    return Err(error);
+                }
+                let Some(catalog) = &self.uncensored else {
+                    return Err(error);
+                };
+                match catalog.audio(track) {
+                    Ok(response) => (response, "mp3".to_owned()),
+                    Err(_) => return Err(error),
+                }
+            }
+        };
+        ensure!(
+            response.content_length().unwrap_or(0) <= MAX_AUDIO,
+            "Аудиофайл слишком большой"
+        );
         let total = response.content_length();
         let buffer = SharedBuffer::new(MAX_AUDIO as usize, total)
             .context("Не удалось создать временный аудиокэш")?;

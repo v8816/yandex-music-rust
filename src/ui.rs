@@ -122,6 +122,8 @@ pub(crate) struct App {
     tx: SyncSender<Job>,
     state: Arc<Mutex<Snapshot>>,
     page: Page,
+    uncensored_open: bool,
+    uncensored_error: String,
     bridge: Option<Bridge>,
     token: String,
     browser_login: Option<BrowserLogin>,
@@ -268,6 +270,8 @@ impl App {
             tx,
             state,
             page: Page::Home,
+            uncensored_open: false,
+            uncensored_error: String::new(),
             bridge: None,
             token: String::new(),
             browser_login: None,
@@ -336,6 +340,9 @@ impl App {
                     app.account_status = "Не удалось прочитать сохранённую сессию Windows".into()
                 }
             }
+        }
+        if crate::uncensored::Settings::load().fallback {
+            app.send("uncensored_refresh", json!({}));
         }
         app
     }
@@ -509,12 +516,14 @@ impl App {
                     }
                     "like" => self.status = "Добавлено в любимое".into(),
                     "unlike" => self.status = "Убрано из любимого".into(),
+                    "uncensored_settings" | "uncensored_refresh" => self.uncensored_error.clear(),
                     _ => self.status.clear(),
                 },
                 Ok(Err(e)) if matches!(name.as_str(), "login" | "logout") => {
                     self.account_status = e;
                 }
                 Ok(Err(e)) if name == "recommendations" => self.recommendations_error = e,
+                Ok(Err(e)) if name.starts_with("uncensored_") => self.uncensored_error = e,
                 Ok(Err(e)) if name == "search" => {
                     if self.query.trim() == self.submitted_query {
                         self.search_error = e;
@@ -528,6 +537,7 @@ impl App {
     }
 
     fn navigate(&mut self, page: Page, signed_in: bool) {
+        self.uncensored_open = false;
         if page == Page::Playlists {
             self.opened_playlist = None;
             self.playlist_tracks.clear();
@@ -736,9 +746,16 @@ impl App {
     }
 
     fn settings(&mut self, ui: &mut egui::Ui, s: &Snapshot) {
+        if self.uncensored_open {
+            self.uncensored_settings(ui, s);
+            return;
+        }
         ui.label(RichText::new("Настройки").size(30.0).strong());
         ui.add_space(8.0);
         ScrollArea::vertical().id_salt("settings").show(ui, |ui| {
+            if ui.button("Yandex Music UnCensored").clicked() {
+                self.uncensored_open = true;
+            }
             card().show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 self.account(ui, s);
@@ -900,6 +917,84 @@ impl App {
                 }
             });
         });
+    }
+
+    fn uncensored_settings(&mut self, ui: &mut egui::Ui, s: &Snapshot) {
+        use crate::uncensored::Visual;
+        if ui.button("К настройкам").clicked() || ui.input(|input| input.key_pressed(Key::Escape))
+        {
+            self.uncensored_open = false;
+            return;
+        }
+        ui.add_space(8.0);
+        ui.heading(RichText::new("Yandex Music UnCensored").size(26.0));
+        ui.add_space(8.0);
+        let busy = self
+            .pending
+            .iter()
+            .any(|(name, _)| name.starts_with("uncensored_"));
+        let mut settings = s.uncensored;
+        let mut changed = false;
+        let mut refresh = false;
+        ScrollArea::vertical()
+            .id_salt("uncensored-settings")
+            .show(ui, |ui| {
+                card().show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.heading("Карточка трека");
+                    ui.add_space(4.0);
+                    ui.add_enabled_ui(!busy, |ui| {
+                        for (mode, label) in [
+                            (Visual::Cover, "Обложка"),
+                            (Visual::Pulse, "Пульс"),
+                            (Visual::Orbit, "Орбита"),
+                        ] {
+                            changed |= ui.radio_value(&mut settings.visual, mode, label).changed();
+                        }
+                    });
+                    ui.label(
+                        RichText::new(match settings.visual {
+                            Visual::Cover => "Цвет фона берётся из обложки",
+                            Visual::Pulse => "Ореол обложки реагирует на громкость трека",
+                            Visual::Orbit => "Кольцо вокруг обложки показывает ход трека",
+                        })
+                        .color(MUTED),
+                    );
+                });
+                card().show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.heading("Записи без цензуры");
+                    ui.add_space(4.0);
+                    ui.add_enabled_ui(!busy, |ui| {
+                        changed |= ui
+                            .checkbox(&mut settings.fallback, "Искать замену недоступным трекам")
+                            .changed();
+                        refresh |= ui.button("Проверить каталог").clicked();
+                    });
+                    if busy {
+                        ui.label("Проверка…");
+                    } else if !self.uncensored_error.is_empty() {
+                        ui.label(format!("Ошибка UnCensored. {}", self.uncensored_error));
+                    } else if let Some(count) = s.uncensored_count {
+                        ui.label(if count == 0 {
+                            "Проверенных записей пока нет".into()
+                        } else {
+                            format!("Проверенных записей: {count}")
+                        });
+                    }
+                    ui.hyperlink_to("Проект Iakovyt на GitHub", crate::uncensored::PROJECT);
+                });
+            });
+        if changed {
+            self.send(
+                "uncensored_settings",
+                serde_json::to_value(settings).expect("serializable settings"),
+            );
+            refresh |= settings.fallback && !s.uncensored.fallback;
+        }
+        if refresh {
+            self.send("uncensored_refresh", json!({}));
+        }
     }
 
     fn playlist_page(&mut self, ui: &mut egui::Ui, s: &Snapshot, playlist: &Playlist) {
@@ -1868,9 +1963,19 @@ impl App {
                 (color.b() as f32 * factor) as u8,
             )
         };
+        let pulse = if s.playing
+            && s.track
+                .as_ref()
+                .is_some_and(|playing| playing.id == track.id)
+            && s.uncensored.visual == crate::uncensored::Visual::Pulse
+        {
+            s.audio_peak
+        } else {
+            0.0
+        };
         for (pos, factor) in [
             (area.left_top(), 0.42),
-            (area.right_top(), 0.68),
+            (area.right_top(), 0.68 + 0.26 * pulse),
             (area.right_bottom(), 0.3),
             (area.left_bottom(), 0.5),
         ] {
@@ -1900,6 +2005,47 @@ impl App {
             ui.add_space(((area.height() - size - 240.0) * 0.5).max(8.0));
             ui.vertical_centered(|ui| {
                 let cover = self.covers.draw(ui, track.cover(), size);
+                match s.uncensored.visual {
+                    crate::uncensored::Visual::Cover => {}
+                    crate::uncensored::Visual::Pulse if pulse > 0.0 => {
+                        ui.painter().rect_stroke(
+                            cover.rect.expand(3.0 + 5.0 * pulse),
+                            12,
+                            egui::Stroke::new(
+                                1.0_f32 + 3.0 * pulse,
+                                Color32::from_rgba_unmultiplied(
+                                    255,
+                                    220,
+                                    60,
+                                    (160.0 * pulse) as u8,
+                                ),
+                            ),
+                            egui::StrokeKind::Outside,
+                        );
+                    }
+                    crate::uncensored::Visual::Pulse => {}
+                    crate::uncensored::Visual::Orbit
+                        if s.duration > 0.0
+                            && s.track
+                                .as_ref()
+                                .is_some_and(|playing| playing.id == track.id) =>
+                    {
+                        let rect = cover.rect.expand(5.0);
+                        let fraction = (s.position / s.duration).clamp(0.0, 1.0);
+                        ui.painter().rect_stroke(
+                            rect,
+                            12,
+                            egui::Stroke::new(1.0_f32, MUTED),
+                            egui::StrokeKind::Outside,
+                        );
+                        let angle = std::f32::consts::TAU * fraction as f32;
+                        let direction = egui::vec2(angle.sin(), -angle.cos());
+                        let edge = direction.abs().max_elem();
+                        let position = rect.center() + direction * (rect.width() * 0.5 / edge);
+                        ui.painter().circle_filled(position, 4.0, YELLOW);
+                    }
+                    crate::uncensored::Visual::Orbit => {}
+                }
                 self.track_menu(&cover, track);
                 ui.add_space(14.0);
                 ui.label(RichText::new(&track.title).size(28.0).strong());

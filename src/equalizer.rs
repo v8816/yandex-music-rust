@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     sync::{
         Arc,
-        atomic::{AtomicU32, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -29,6 +29,8 @@ pub struct Settings {
 pub struct Control {
     settings: Arc<AtomicU64>,
     volume: Arc<AtomicU32>,
+    meter: Arc<AtomicBool>,
+    peak: Arc<AtomicU32>,
 }
 
 impl Default for Control {
@@ -36,6 +38,8 @@ impl Default for Control {
         Self {
             settings: Arc::new(AtomicU64::new(0)),
             volume: Arc::new(AtomicU32::new(1.0_f32.to_bits())),
+            meter: Arc::new(AtomicBool::new(false)),
+            peak: Arc::new(AtomicU32::new(0)),
         }
     }
 }
@@ -60,6 +64,15 @@ impl Control {
 
     pub fn set_volume(&self, volume: f32) {
         self.volume.store(volume.to_bits(), Ordering::Relaxed);
+    }
+
+    pub fn set_meter(&self, enabled: bool) {
+        self.meter.store(enabled, Ordering::Relaxed);
+        self.peak.store(0, Ordering::Relaxed);
+    }
+
+    pub fn peak(&self) -> f32 {
+        f32::from_bits(self.peak.load(Ordering::Relaxed))
     }
 }
 
@@ -136,6 +149,9 @@ pub struct Equalized<S> {
     headroom: f32,
     volume: f32,
     active: bool,
+    meter: bool,
+    peak: f32,
+    meter_samples: usize,
 }
 
 impl<S: Source> Equalized<S> {
@@ -154,10 +170,14 @@ impl<S: Source> Equalized<S> {
             headroom: 1.0,
             volume: 1.0,
             active: false,
+            meter: false,
+            peak: 0.0,
+            meter_samples: 0,
         }
     }
 
     fn refresh(&mut self) {
+        self.meter = self.control.meter.load(Ordering::Relaxed);
         self.volume = f32::from_bits(self.control.volume.load(Ordering::Relaxed));
         let settings = self.control.settings.load(Ordering::Relaxed);
         let rate = self.source.sample_rate();
@@ -212,16 +232,29 @@ impl<S: Source> Iterator for Equalized<S> {
         } else {
             0
         };
-        if !self.active {
-            return Some(sample * self.volume);
-        }
         let mut out = sample;
-        for (filter, delay) in self.filters.iter().zip(&mut self.delays[channel]) {
-            if let Some(filter) = filter {
-                out = filter.apply(out, delay);
+        if self.active {
+            for (filter, delay) in self.filters.iter().zip(&mut self.delays[channel]) {
+                if let Some(filter) = filter {
+                    out = filter.apply(out, delay);
+                }
+            }
+            out = (out * self.headroom * self.volume).clamp(-1.0, 1.0);
+        } else {
+            out *= self.volume;
+        }
+        if self.meter {
+            self.peak = self.peak.max(out.abs());
+            self.meter_samples += 1;
+            if self.meter_samples >= (self.rate as usize / 20) * self.delays.len() {
+                self.control
+                    .peak
+                    .store(self.peak.min(1.0).to_bits(), Ordering::Relaxed);
+                self.peak = 0.0;
+                self.meter_samples = 0;
             }
         }
-        Some((out * self.headroom * self.volume).clamp(-1.0, 1.0))
+        Some(out)
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
