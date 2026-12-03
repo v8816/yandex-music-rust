@@ -6,7 +6,7 @@ use reqwest::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     io::{Read, Write},
     path::PathBuf,
     time::Duration,
@@ -15,6 +15,9 @@ use std::{
 pub const PROJECT: &str = "https://github.com/Iakovyt/Yandex-Music-UnCensored";
 const DATA: &str =
     "https://raw.githubusercontent.com/Iakovyt/Yandex-Music-UnCensored-Data/refs/heads/main/";
+const ARCHIVE: &str = "https://raw.githubusercontent.com/Hazzz895/FckCensorData/refs/heads/main/";
+const ARCHIVE_TEMPLATE: &str =
+    "raw.githubusercontent.com/Hazzz895/FckCensorData/refs/heads/main/tracks/%%";
 const MAX_CATALOG: u64 = 2 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -25,11 +28,22 @@ pub enum Visual {
     Orbit,
 }
 
-#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     pub visual: Visual,
     pub fallback: bool,
+    pub archive: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            visual: Visual::Cover,
+            fallback: false,
+            archive: true,
+        }
+    }
 }
 
 fn data_dir() -> PathBuf {
@@ -84,27 +98,30 @@ struct Provenance {
 pub(crate) struct Catalog {
     http: Client,
     entries: HashMap<u64, Url>,
+    archive: Option<HashSet<u64>>,
 }
 
 impl Catalog {
-    pub fn fetch() -> Result<Self> {
+    pub fn fetch(use_archive: bool) -> Result<Self> {
         let http = Client::builder()
             .user_agent(concat!("YandexMusicRust/", env!("CARGO_PKG_VERSION")))
             .redirect(Policy::none())
             .connect_timeout(Duration::from_secs(5))
             .timeout(Duration::from_secs(20))
             .build()?;
-        let response = http
-            .get(format!("{DATA}catalog.json"))
-            .send()?
-            .error_for_status()?;
-        ensure!(response.status().is_success(), "Каталог не ответил");
-        let mut bytes = Vec::new();
-        response.take(MAX_CATALOG + 1).read_to_end(&mut bytes)?;
-        ensure!(bytes.len() as u64 <= MAX_CATALOG, "Каталог слишком большой");
+        let entries = parse(&fetch_index(&http, format!("{DATA}catalog.json"))?)
+            .context("Проверенный каталог недоступен")?;
+        let archive = use_archive
+            .then(|| {
+                let bytes = fetch_index(&http, format!("{ARCHIVE}list_v2.json"))?;
+                parse_archive(&bytes)
+            })
+            .transpose()
+            .context("Архив FckCensorData недоступен")?;
         Ok(Self {
             http,
-            entries: parse(&bytes)?,
+            entries,
+            archive,
         })
     }
 
@@ -112,19 +129,75 @@ impl Catalog {
         self.entries.len()
     }
 
+    pub fn archive_len(&self) -> Option<usize> {
+        self.archive.as_ref().map(HashSet::len)
+    }
+
     pub fn contains(&self, id: u64) -> bool {
-        self.entries.contains_key(&id)
+        self.entries.contains_key(&id) || self.archive.as_ref().is_some_and(|ids| ids.contains(&id))
     }
 
     pub fn audio(&self, id: u64) -> Result<Response> {
-        let url = self
-            .entries
-            .get(&id)
-            .context("В каталоге нет проверенной записи этого трека")?;
-        let response = self.http.get(url.clone()).send()?.error_for_status()?;
+        if let Some(url) = self.entries.get(&id) {
+            return self.get_audio(url.clone());
+        }
+        ensure!(self.contains(id), "В каталоге нет записи этого трека");
+        self.get_audio(Url::parse(&format!("{ARCHIVE}tracks/{id}"))?)
+    }
+
+    fn get_audio(&self, url: Url) -> Result<Response> {
+        let response = self.http.get(url).send()?.error_for_status()?;
         ensure!(response.status().is_success(), "Источник записи не ответил");
         Ok(response)
     }
+}
+
+fn fetch_index(http: &Client, url: String) -> Result<Vec<u8>> {
+    let response = http.get(url).send()?.error_for_status()?;
+    ensure!(response.status().is_success(), "Каталог не ответил");
+    let mut bytes = Vec::new();
+    response.take(MAX_CATALOG + 1).read_to_end(&mut bytes)?;
+    ensure!(bytes.len() as u64 <= MAX_CATALOG, "Каталог слишком большой");
+    Ok(bytes)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ArchiveStorage {
+    url_template: String,
+    track_ids: Vec<ArchiveTrack>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum ArchiveTrack {
+    Id(u64),
+    Entry { id: u64 },
+}
+
+fn parse_archive(bytes: &[u8]) -> Result<HashSet<u64>> {
+    #[derive(Deserialize)]
+    struct Index {
+        sources: Vec<Source>,
+    }
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Source {
+        #[serde(default)]
+        tracks_storages: Vec<ArchiveStorage>,
+    }
+    let index: Index = serde_json::from_slice(bytes)?;
+    Ok(index
+        .sources
+        .into_iter()
+        .flat_map(|source| source.tracks_storages)
+        .filter(|storage| storage.url_template == ARCHIVE_TEMPLATE)
+        .flat_map(|storage| storage.track_ids)
+        .map(|track| match track {
+            ArchiveTrack::Id(id) | ArchiveTrack::Entry { id } => id,
+        })
+        .filter(|id| *id != 0)
+        .collect())
 }
 
 fn parse(bytes: &[u8]) -> Result<HashMap<u64, Url>> {
@@ -168,6 +241,25 @@ fn parse(bytes: &[u8]) -> Result<HashMap<u64, Url>> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn archive_counts_exact_ids_from_the_audio_storage() {
+        let index = json!({"sources":[{
+            "tracks": {"50": {"title": "Metadata only"}},
+            "tracksStorages": [
+                {"urlTemplate": ARCHIVE_TEMPLATE, "trackIds": [1, {"id": 2, "durationMs": 8000}, 1, 0],
+                 "tracks": {"3": 2}},
+                {"urlTemplate": "example.org/audio/%%", "trackIds": [4]}
+            ]
+        }]});
+        assert_eq!(
+            parse_archive(&serde_json::to_vec(&index).unwrap()).unwrap(),
+            HashSet::from([1, 2])
+        );
+        let previous_settings: Settings = serde_json::from_str(r#"{"fallback":true}"#).unwrap();
+        assert!(previous_settings.fallback);
+        assert!(previous_settings.archive);
+    }
 
     #[test]
     fn catalog_needs_evidence_and_exact_audio_id() {
