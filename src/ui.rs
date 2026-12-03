@@ -149,7 +149,7 @@ pub(crate) struct App {
     pending: Vec<(String, Receiver<Reply>)>,
     status: String,
     mini: bool,
-    seek: Option<f64>,
+    seek: Option<(u64, f64)>,
     volume_target: Option<f32>,
     volume_sent: Option<f32>,
     equalizer_open: bool,
@@ -969,18 +969,23 @@ impl App {
                         changed |= ui
                             .checkbox(&mut settings.fallback, "Искать замену недоступным трекам")
                             .changed();
+                        changed |= ui
+                            .checkbox(&mut settings.archive, "Использовать архив FckCensorData")
+                            .on_hover_text("Происхождение записей в архиве не проверено")
+                            .changed();
                         refresh |= ui.button("Проверить каталог").clicked();
                     });
                     if busy {
                         ui.label("Проверка…");
                     } else if !self.uncensored_error.is_empty() {
                         ui.label(format!("Ошибка UnCensored. {}", self.uncensored_error));
-                    } else if let Some(count) = s.uncensored_count {
-                        ui.label(if count == 0 {
-                            "Проверенных записей пока нет".into()
-                        } else {
-                            format!("Проверенных записей: {count}")
-                        });
+                    } else {
+                        if let Some(count) = s.uncensored_count {
+                            ui.label(format!("Проверенный каталог · {count} записей"));
+                        }
+                        if let Some(count) = s.uncensored_archive_count {
+                            ui.label(format!("Архив FckCensorData · {count} треков в индексе"));
+                        }
                     }
                     ui.hyperlink_to("Проект Iakovyt на GitHub", crate::uncensored::PROJECT);
                 });
@@ -990,7 +995,8 @@ impl App {
                 "uncensored_settings",
                 serde_json::to_value(settings).expect("serializable settings"),
             );
-            refresh |= settings.fallback && !s.uncensored.fallback;
+            refresh |= (settings.fallback && !s.uncensored.fallback)
+                || settings.archive != s.uncensored.archive;
         }
         if refresh {
             self.send("uncensored_refresh", json!({}));
@@ -2165,22 +2171,34 @@ impl App {
     }
 
     fn progress(&mut self, ui: &mut egui::Ui, s: &Snapshot) {
+        if s.loading || self.seek.is_some_and(|(id, _)| id != s.playback_id) {
+            self.seek = None;
+        }
         ui.horizontal(|ui| {
             let width = ui.available_width();
             let gap = ui.spacing().item_spacing.x;
-            let position = self.seek.unwrap_or(s.position).clamp(0.0, s.duration);
+            let position = self.seek.map_or(s.position, |(_, seconds)| seconds);
             time_label(ui, position);
             ui.spacing_mut().slider_width = (width - 2.0 * (TIME_LABEL_WIDTH + gap)).max(1.0);
-            let mut target = position;
-            let slider = ui.add_enabled(
-                s.duration > 0.0 && !s.loading,
-                Slider::new(&mut target, 0.0..=s.duration.max(1.0)).show_value(false),
-            );
+            let mut target = position.clamp(0.0, s.duration);
+            let slider = ui
+                .push_id(("playback-progress", s.playback_id), |ui| {
+                    ui.add_enabled(
+                        s.duration > 0.0 && !s.loading,
+                        Slider::new(&mut target, 0.0..=s.duration).show_value(false),
+                    )
+                })
+                .inner;
             if slider.dragged() {
-                self.seek = Some(target);
+                self.seek = Some((s.playback_id, target));
             }
-            if slider.drag_stopped() || (slider.changed() && !slider.dragged()) {
-                self.send("seek", json!({"seconds":target}));
+            if (slider.drag_stopped() && self.seek.is_some())
+                || (slider.changed() && !slider.dragged())
+            {
+                self.send(
+                    "seek",
+                    json!({"seconds":target, "playback_id":s.playback_id}),
+                );
                 self.seek = None;
             }
             time_label(ui, s.duration);
@@ -2927,7 +2945,10 @@ fn seek_command(s: &Snapshot, delta: f64) -> Option<(&'static str, Value)> {
         return None;
     }
     let seconds = (s.position + delta).clamp(0.0, s.duration);
-    Some(("seek", json!({ "seconds": seconds })))
+    Some((
+        "seek",
+        json!({"seconds":seconds, "playback_id":s.playback_id}),
+    ))
 }
 
 fn volume_to_db(linear: f32) -> f32 {
@@ -3151,7 +3172,8 @@ fn time_label(ui: &mut egui::Ui, seconds: f64) {
                 .monospace()
                 .size(11.0)
                 .color(Color32::from_gray(162)),
-        ),
+        )
+        .truncate(),
     );
 }
 

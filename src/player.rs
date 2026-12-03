@@ -80,7 +80,11 @@ pub struct Snapshot {
     #[serde(skip, default)]
     pub(crate) uncensored_count: Option<usize>,
     #[serde(skip, default)]
+    pub(crate) uncensored_archive_count: Option<usize>,
+    #[serde(skip, default)]
     pub(crate) audio_peak: f32,
+    #[serde(skip, default)]
+    pub(crate) playback_id: u64,
     pub error: String,
 }
 
@@ -288,6 +292,7 @@ impl Player {
 
     fn snapshot(&self) -> Snapshot {
         let mut s = self.state.clone();
+        s.playback_id = self.generation;
         s.wave_undo = self.wave_history.is_some();
         s.wave_station = self.wave.as_ref().map(|wave| wave.station.clone());
         s.wave_mood = self.wave.as_ref().and_then(|wave| wave.mood.clone());
@@ -865,8 +870,9 @@ impl Player {
             return;
         }
         let (tx, rx) = mpsc::channel();
+        let archive = self.state.uncensored.archive;
         thread::spawn(move || {
-            let _ = tx.send(crate::uncensored::Catalog::fetch());
+            let _ = tx.send(crate::uncensored::Catalog::fetch(archive));
         });
         self.catalog_refresh = Some((rx, job.reply));
     }
@@ -882,7 +888,12 @@ impl Player {
         };
         let (_, reply) = self.catalog_refresh.take().unwrap();
         let result = response.map(|catalog| {
+            let archive_count = catalog.archive_len();
+            if archive_count.is_some() != self.state.uncensored.archive {
+                return json!({"ok": true});
+            }
             self.state.uncensored_count = Some(catalog.len());
+            self.state.uncensored_archive_count = archive_count;
             if self.state.uncensored.fallback {
                 self.api.uncensored = Some(Arc::new(catalog));
             }
@@ -1100,6 +1111,12 @@ impl Player {
             "next" => self.advance(false, false)?,
             "previous" => self.advance(true, false)?,
             "seek" => {
+                if a["playback_id"]
+                    .as_u64()
+                    .is_some_and(|id| id != self.generation)
+                {
+                    return Ok(json!({"ok": true}));
+                }
                 let seconds = number("seconds")?;
                 ensure!(
                     seconds >= 0.0 && seconds <= self.state.duration,
@@ -1172,13 +1189,15 @@ impl Player {
             "uncensored_settings" => {
                 let settings: crate::uncensored::Settings = serde_json::from_value(a.clone())?;
                 settings.save()?;
+                if !settings.fallback || settings.archive != self.state.uncensored.archive {
+                    self.api.uncensored = None;
+                }
+                if settings.archive != self.state.uncensored.archive {
+                    self.state.uncensored_archive_count = None;
+                }
                 self.state.uncensored = settings;
                 self.eq_control
                     .set_meter(settings.visual == crate::uncensored::Visual::Pulse);
-                if !settings.fallback {
-                    self.api.uncensored = None;
-                    self.state.uncensored_count = None;
-                }
             }
             "stop" => {
                 self.loader.cancel();
@@ -1208,6 +1227,29 @@ impl Player {
 
 #[cfg(test)]
 mod snapshot_tests {
+    use super::*;
+
+    #[test]
+    fn late_seek_from_previous_playback_is_ignored() {
+        let mut player = Player::new().unwrap();
+        player.generation = 2;
+        player.state.loading = true;
+        player.state.duration = 20.0;
+
+        assert_eq!(player.snapshot().playback_id, 2);
+        assert!(
+            player
+                .command("seek", &json!({"seconds":60.0,"playback_id":1}))
+                .is_ok()
+        );
+        assert_eq!(player.snapshot().position, 0.0);
+        assert!(
+            player
+                .command("seek", &json!({"seconds":10.0,"playback_id":2}))
+                .is_err()
+        );
+    }
+
     #[test]
     fn public_snapshot_round_trip_does_not_expose_account() {
         let state = super::Snapshot {
