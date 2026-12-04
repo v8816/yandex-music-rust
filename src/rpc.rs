@@ -3,12 +3,14 @@ use anyhow::{Result, bail, ensure};
 use discord_rich_presence::DiscordIpc;
 use serde_json::{Value, json};
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 pub use discord_rich_presence::DiscordIpcClient as Client;
+#[cfg(target_os = "macos")]
+pub use macos_client::Client;
 #[cfg(windows)]
 pub use windows_client::Client;
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 const MAX_PAYLOAD: usize = 1024 * 1024;
 
 // Shared music application IDs used by FozerG/WinYandexMusicRPC.
@@ -99,7 +101,7 @@ pub fn music_activity(
     activity
 }
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 fn encode_frame(opcode: u32, payload: &[u8]) -> Result<Vec<u8>> {
     ensure!(
         payload.len() <= MAX_PAYLOAD,
@@ -112,7 +114,7 @@ fn encode_frame(opcode: u32, payload: &[u8]) -> Result<Vec<u8>> {
     Ok(frame)
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn receive(client: &mut impl DiscordIpc) -> Result<(u32, Value)> {
     for _ in 0..8 {
         let mut header = [0; 8];
@@ -136,6 +138,18 @@ fn receive(client: &mut impl DiscordIpc) -> Result<(u32, Value)> {
         return Ok((opcode, serde_json::from_slice(&payload)?));
     }
     bail!("Discord не прислал ответ после ping")
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+fn send_handshake(
+    client: &mut impl DiscordIpc,
+) -> std::result::Result<(), Box<dyn std::error::Error>> {
+    client.send(json!({"v": 1, "client_id": client.get_client_id()}), 0)?;
+    let (opcode, reply) = client.recv()?;
+    if opcode != 1 || reply["evt"] != "READY" {
+        return Err("Discord отклонил подключение RPC".into());
+    }
+    Ok(())
 }
 
 pub fn publish(client: &mut impl DiscordIpc, activity: Value, nonce: &str) -> Result<()> {
@@ -236,12 +250,7 @@ mod windows_client {
         }
 
         fn send_handshake(&mut self) -> IpcResult<()> {
-            self.send(json!({"v": 1, "client_id": self.id}), 0)?;
-            let (opcode, reply) = self.recv()?;
-            if opcode != 1 || reply["evt"] != "READY" {
-                return Err("Discord отклонил подключение RPC".into());
-            }
-            Ok(())
+            super::send_handshake(self)
         }
 
         fn send(&mut self, data: serde_json::Value, opcode: u8) -> IpcResult<()> {
@@ -296,6 +305,113 @@ mod windows_client {
             self.socket = None;
             result
         }
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod macos_client {
+    use discord_rich_presence::DiscordIpc;
+    use serde_json::{Value, json};
+    use std::{
+        error::Error,
+        io::{self, Read, Write},
+        os::unix::net::UnixStream,
+        path::PathBuf,
+        time::Duration,
+    };
+
+    type IpcResult<T> = std::result::Result<T, Box<dyn Error>>;
+    const TIMEOUT: Duration = Duration::from_millis(750);
+
+    pub struct Client {
+        id: String,
+        socket: Option<UnixStream>,
+    }
+
+    impl Client {
+        pub fn new(id: &str) -> IpcResult<Self> {
+            Ok(Self {
+                id: id.into(),
+                socket: None,
+            })
+        }
+
+        fn socket(&mut self) -> io::Result<&mut UnixStream> {
+            self.socket.as_mut().ok_or_else(|| {
+                io::Error::new(io::ErrorKind::NotConnected, "Соединение с Discord закрыто")
+            })
+        }
+    }
+
+    impl DiscordIpc for Client {
+        fn get_client_id(&self) -> &String {
+            &self.id
+        }
+
+        fn connect_ipc(&mut self) -> IpcResult<()> {
+            for dir in [std::env::temp_dir(), PathBuf::from("/tmp")] {
+                for index in 0..10 {
+                    if let Ok(socket) =
+                        UnixStream::connect(dir.join(format!("discord-ipc-{index}")))
+                    {
+                        socket.set_read_timeout(Some(TIMEOUT))?;
+                        socket.set_write_timeout(Some(TIMEOUT))?;
+                        self.socket = Some(socket);
+                        return Ok(());
+                    }
+                }
+            }
+            Err("Запустите настольный Discord".into())
+        }
+
+        fn send_handshake(&mut self) -> IpcResult<()> {
+            super::send_handshake(self)
+        }
+
+        fn send(&mut self, data: Value, opcode: u8) -> IpcResult<()> {
+            let frame = super::encode_frame(u32::from(opcode), &serde_json::to_vec(&data)?)?;
+            self.write(&frame)
+        }
+
+        fn recv(&mut self) -> IpcResult<(u32, Value)> {
+            super::receive(self).map_err(Into::into)
+        }
+
+        fn read(&mut self, buffer: &mut [u8]) -> IpcResult<()> {
+            Ok(self.socket()?.read_exact(buffer)?)
+        }
+
+        fn write(&mut self, data: &[u8]) -> IpcResult<()> {
+            Ok(self.socket()?.write_all(data)?)
+        }
+
+        fn close(&mut self) -> IpcResult<()> {
+            let result = self.send(json!({}), 2);
+            self.socket = None;
+            result
+        }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn discord_socket_accepts_ping_and_does_not_wait_indefinitely() {
+        let (socket, mut peer) = UnixStream::pair().unwrap();
+        let timeout = Some(Duration::from_millis(100));
+        socket.set_read_timeout(timeout).unwrap();
+        peer.set_read_timeout(timeout).unwrap();
+        let mut client = Client {
+            id: "test".into(),
+            socket: Some(socket),
+        };
+        let ping = super::encode_frame(3, b"ping").unwrap();
+        peer.write_all(&ping).unwrap();
+        peer.write_all(&super::encode_frame(1, br#"{"evt":"READY"}"#).unwrap())
+            .unwrap();
+        assert_eq!(client.recv().unwrap(), (1, json!({"evt": "READY"})));
+        let mut pong = vec![0; ping.len()];
+        peer.read_exact(&mut pong).unwrap();
+        assert_eq!(pong, super::encode_frame(4, b"ping").unwrap());
+        assert!(client.recv().is_err());
     }
 }
 

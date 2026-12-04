@@ -84,6 +84,9 @@ pub struct Snapshot {
     pub(crate) audio_peak: f32,
     #[serde(skip, default)]
     pub(crate) playback_id: u64,
+    #[cfg(target_os = "macos")]
+    #[serde(skip)]
+    pub(crate) has_audio: bool,
     pub error: String,
 }
 
@@ -103,25 +106,31 @@ pub fn start(
                 return;
             }
         };
-        let (media_tx, media_rx) = mpsc::sync_channel::<Job>(8);
         #[cfg(windows)]
-        let (mut media, mut media_window) = (None, window);
+        let ((media_tx, media_rx), mut media, mut media_window) =
+            (mpsc::sync_channel::<Job>(8), None, window);
         #[cfg(not(windows))]
-        let _ = (window, media_tx);
+        let _ = window;
+        #[cfg(windows)]
         let mut publish = |player: &mut Player| {
             let snapshot = player.snapshot();
-            #[cfg(windows)]
+            if snapshot.track.is_some()
+                && let Some(hwnd) = media_window.take()
             {
-                if snapshot.track.is_some()
-                    && let Some(hwnd) = media_window.take()
-                {
-                    media = crate::media_session::Session::new(hwnd, media_tx.clone()).ok();
-                }
-                if let Some(media) = &mut media {
-                    media.update(&snapshot);
-                }
+                media = crate::media_session::Session::new(hwnd, media_tx.clone()).ok();
+            }
+            if let Some(media) = &mut media {
+                media.update(&snapshot);
             }
             *published.lock().unwrap() = snapshot;
+        };
+        #[cfg(not(windows))]
+        let publish = |player: &mut Player| {
+            let snapshot = player.snapshot();
+            let mut published = published.lock().unwrap();
+            #[cfg(target_os = "macos")]
+            crate::media::update(&snapshot);
+            *published = snapshot;
         };
         publish(&mut player);
         wake_ui();
@@ -139,10 +148,13 @@ pub fn start(
             } else {
                 750
             };
-            match media_rx
+            #[cfg(windows)]
+            let job = media_rx
                 .try_recv()
-                .map_or_else(|_| rx.recv_timeout(Duration::from_millis(wait)), Ok)
-            {
+                .map_or_else(|_| rx.recv_timeout(Duration::from_millis(wait)), Ok);
+            #[cfg(not(windows))]
+            let job = rx.recv_timeout(Duration::from_millis(wait));
+            match job {
                 Ok(job) => {
                     if job.name == "uncensored_refresh" {
                         player.refresh_catalog(job);
@@ -310,6 +322,10 @@ impl Player {
             }
             .as_secs_f64();
             s.playing = !sink.is_paused() && !sink.empty();
+            #[cfg(target_os = "macos")]
+            {
+                s.has_audio = !sink.empty();
+            }
         }
         s
     }

@@ -145,13 +145,45 @@ mod storage {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+mod storage {
+    use anyhow::Result;
+    use security_framework::passwords::{
+        delete_generic_password, get_generic_password, set_generic_password,
+    };
+
+    const SERVICE: &str = "io.github.v8816.yandex-music-rust";
+    const ACCOUNT: &str = "YandexMusicRust/OAuth";
+    const ITEM_NOT_FOUND: i32 = -25300; // errSecItemNotFound
+
+    pub fn read() -> Result<Option<String>> {
+        match get_generic_password(SERVICE, ACCOUNT) {
+            Ok(bytes) => Ok(Some(String::from_utf8(bytes)?)),
+            Err(error) if error.code() == ITEM_NOT_FOUND => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    pub fn save(token: &str) -> Result<()> {
+        Ok(set_generic_password(SERVICE, ACCOUNT, token.as_bytes())?)
+    }
+
+    pub fn clear() -> Result<()> {
+        match delete_generic_password(SERVICE, ACCOUNT) {
+            Ok(()) => Ok(()),
+            Err(error) if error.code() == ITEM_NOT_FOUND => Ok(()),
+            Err(error) => Err(error.into()),
+        }
+    }
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 mod storage {
     pub fn read() -> anyhow::Result<Option<String>> {
         Ok(None)
     }
     pub fn save(_: &str) -> anyhow::Result<()> {
-        anyhow::bail!("Сохранение сессии поддерживается в Windows")
+        anyhow::bail!("Сохранение сессии недоступно на этой платформе")
     }
     pub fn clear() -> anyhow::Result<()> {
         Ok(())
