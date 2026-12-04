@@ -34,7 +34,7 @@ xcrun lipo -create \
     "$CARGO_TARGET_DIR/aarch64-apple-darwin/release/yandex-music-rust" \
     "$CARGO_TARGET_DIR/x86_64-apple-darwin/release/yandex-music-rust" \
     -output "$executable"
-xcrun lipo -verify_arch arm64 x86_64 "$executable"
+xcrun lipo "$executable" -verify_arch arm64 x86_64
 chmod 755 "$executable"
 
 plist="$app/Contents/Info.plist"
@@ -44,15 +44,7 @@ plutil -replace CFBundleVersion -string "$bundle_version" "$plist"
 plutil -replace LSMinimumSystemVersion -string "$MACOSX_DEPLOYMENT_TARGET" "$plist"
 plutil -lint "$plist"
 
-iconset="$staging/AppIcon.iconset"
-mkdir "$iconset"
-for size in 16 32 128 256 512; do
-    sips -z "$size" "$size" assets/app.png --out "$iconset/icon_${size}x${size}.png" >/dev/null
-    retina_size=$((size * 2))
-    sips -z "$retina_size" "$retina_size" assets/app.png \
-        --out "$iconset/icon_${size}x${size}@2x.png" >/dev/null
-done
-iconutil -c icns "$iconset" -o "$resources/AppIcon.icns"
+sips -s format icns assets/app.png --out "$resources/AppIcon.icns" >/dev/null
 cp LICENSE-UPSTREAM "$resources/"
 
 if [[ -n ${MACOS_SIGN_IDENTITY:-} ]]; then
