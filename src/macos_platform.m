@@ -19,8 +19,8 @@ void ymr_show_player_window(void) {
     if (!window) {
         return;
     }
-    if (@available(macOS 14.0, *)) {
-        [app activate];
+    if ([app respondsToSelector:@selector(activate)]) {
+        [app performSelector:@selector(activate)];
     } else {
         [app activateIgnoringOtherApps:YES];
     }
