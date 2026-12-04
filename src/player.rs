@@ -6,13 +6,12 @@ use crate::worker::{Loaded, Loader};
 use anyhow::{Context, Result, bail, ensure};
 use discord_rich_presence::DiscordIpc;
 use rodio::{
-    Decoder, DeviceTrait, OutputStream, OutputStreamBuilder, Sink, Source, cpal::traits::HostTrait,
+    DeviceTrait, OutputStream, OutputStreamBuilder, Sink, Source, cpal::traits::HostTrait,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
-    io::BufReader,
     sync::{
         Arc, Mutex,
         mpsc::{self, Receiver, SyncSender},
@@ -109,7 +108,7 @@ pub fn start(
         let (mut media, mut media_window) = (None, window);
         #[cfg(not(windows))]
         let _ = (window, media_tx);
-        let mut publish = |player: &Player| {
+        let mut publish = |player: &mut Player| {
             let snapshot = player.snapshot();
             #[cfg(windows)]
             {
@@ -124,11 +123,11 @@ pub fn start(
             }
             *published.lock().unwrap() = snapshot;
         };
-        publish(&player);
+        publish(&mut player);
         wake_ui();
         loop {
             if player.poll_catalog() {
-                publish(&player);
+                publish(&mut player);
                 wake_ui();
             }
             let wait = if player.state.loading {
@@ -155,14 +154,14 @@ pub fn start(
                     let result = player
                         .command(&job.name, &job.args)
                         .map_err(|e| e.to_string());
-                    publish(&player);
+                    publish(&mut player);
                     let _ = job.reply.send(result);
                     wake_ui();
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {
                     let changed = player.tick();
                     if changed || player.state.playing || player.state.loading {
-                        publish(&player);
+                        publish(&mut player);
                         wake_ui();
                     }
                 }
@@ -191,6 +190,7 @@ struct Player {
     wave: Option<Wave>,
     wave_history: Option<WaveHistory>,
     resume_position: Option<f64>,
+    seek_position: Option<(Duration, Duration)>,
     wave_pending: Option<(String, Receiver<Result<crate::api::WaveBatch>>)>,
     wave_retry: Option<Instant>,
     feedback: SyncSender<(Api, String, Value)>,
@@ -221,8 +221,9 @@ struct WaveHistory {
 
 impl Player {
     fn new() -> Result<Self> {
-        let api = Api::new()?;
+        let mut api = Api::new()?;
         let uncensored = crate::uncensored::Settings::load();
+        api.prefer_uncensored = uncensored.fallback;
         let (feedback, events) = mpsc::sync_channel::<(Api, String, Value)>(24);
         thread::spawn(move || {
             for (api, session, event) in events {
@@ -279,6 +280,7 @@ impl Player {
             wave: None,
             wave_history: None,
             resume_position: None,
+            seek_position: None,
             wave_pending: None,
             wave_retry: None,
             feedback,
@@ -290,7 +292,7 @@ impl Player {
         })
     }
 
-    fn snapshot(&self) -> Snapshot {
+    fn snapshot(&mut self) -> Snapshot {
         let mut s = self.state.clone();
         s.playback_id = self.generation;
         s.wave_undo = self.wave_history.is_some();
@@ -298,7 +300,15 @@ impl Player {
         s.wave_mood = self.wave.as_ref().and_then(|wave| wave.mood.clone());
         s.audio_peak = self.eq_control.peak();
         if let Some(sink) = &self.sink {
-            s.position = sink.get_pos().as_secs_f64();
+            let position = sink.get_pos();
+            s.position = match self.seek_position {
+                Some((stale, target)) if stale == position => target,
+                _ => {
+                    self.seek_position = None;
+                    position
+                }
+            }
+            .as_secs_f64();
             s.playing = !sink.is_paused() && !sink.empty();
         }
         s
@@ -307,6 +317,7 @@ impl Player {
     fn play_audio(&mut self, track: &Track, index: Option<usize>) -> u64 {
         self.generation = self.loader.play(&self.api, track, self.state.lossless);
         self.resume_position = None;
+        self.seek_position = None;
         self.autoplay = true;
         self.sink = None;
         self.state.track = Some(track.clone());
@@ -327,7 +338,7 @@ impl Player {
                 let buffer = audio.buffer.clone();
                 let codec = audio.codec;
                 let mut reader = audio.reader;
-                match Decoder::try_from(BufReader::new(reader.clone())) {
+                match reader.clone().decoder() {
                     Ok(decoded) => {
                         buffer.set_patience(READ_PATIENCE);
                         self.start_source(decoded, codec);
@@ -336,7 +347,7 @@ impl Player {
                         buffer.wait_finished();
                         buffer.set_patience(READ_PATIENCE);
                         reader.rewind();
-                        match Decoder::try_from(BufReader::new(reader)) {
+                        match reader.decoder() {
                             Ok(decoded) => self.start_source(decoded, codec),
                             Err(error) => {
                                 self.fail(format!("Не удалось декодировать аудио: {error}"))
@@ -375,10 +386,14 @@ impl Player {
         self.eq_control
             .set_meter(self.state.uncensored.visual == crate::uncensored::Visual::Pulse);
         sink.append(Equalized::new(audio, self.eq_control.clone()));
-        if let Some(position) = self.resume_position.take().filter(|seconds| *seconds > 0.0)
-            && let Err(error) = sink.try_seek(Duration::from_secs_f64(position))
-        {
-            self.state.error = format!("Не удалось восстановить позицию трека: {error}");
+        if let Some(position) = self.resume_position.take().filter(|seconds| *seconds > 0.0) {
+            let target = Duration::from_secs_f64(position);
+            match sink.try_seek(target) {
+                Ok(()) => self.seek_position = Some((sink.get_pos(), target)),
+                Err(error) => {
+                    self.state.error = format!("Не удалось восстановить позицию трека: {error}");
+                }
+            }
         }
         if self.autoplay {
             sink.play();
@@ -413,6 +428,34 @@ impl Player {
     fn active_sink(&self) -> Result<&Sink> {
         ensure!(!self.state.loading, "Трек ещё загружается");
         self.sink.as_ref().context("Сначала выберите трек")
+    }
+
+    fn current_has_replacement(&self) -> bool {
+        self.state
+            .track
+            .as_ref()
+            .is_some_and(|track| self.api.replacement(track.id).is_some())
+    }
+
+    fn reload_changed_recording(&mut self, preferred_before: bool) {
+        if preferred_before == self.current_has_replacement() {
+            return;
+        }
+        let Some(track) = self.state.track.clone() else {
+            return;
+        };
+        let position = if self.sink.as_ref().is_some_and(|sink| !sink.empty()) {
+            self.snapshot().position
+        } else if self.state.loading {
+            self.resume_position.unwrap_or(0.0)
+        } else {
+            return;
+        };
+        let autoplay = self.autoplay;
+        self.play_audio(&track, self.state.index);
+        self.state.position = position.min(self.state.duration);
+        self.resume_position = Some(self.state.position);
+        self.autoplay = autoplay;
     }
 
     fn forward(&self, job: &Job) -> bool {
@@ -894,9 +937,9 @@ impl Player {
             }
             self.state.uncensored_verified = Some(catalog.verified_status());
             self.state.uncensored_archive = archive_status;
-            if self.state.uncensored.fallback {
-                self.api.uncensored = Some(Arc::new(catalog));
-            }
+            let preferred_before = self.current_has_replacement();
+            self.api.uncensored = Some(Arc::new(catalog));
+            self.reload_changed_recording(preferred_before);
             json!({"ok": true})
         });
         let _ = reply.send(result);
@@ -1122,9 +1165,12 @@ impl Player {
                     seconds >= 0.0 && seconds <= self.state.duration,
                     "Позиция за пределами трека"
                 );
-                self.active_sink()?
-                    .try_seek(Duration::from_secs_f64(seconds))
+                let target = Duration::from_secs_f64(seconds);
+                let sink = self.active_sink()?;
+                sink.try_seek(target)
                     .map_err(|error| anyhow::anyhow!("Не удалось перемотать: {error}"))?;
+                // Rodio publishes its position just before applying the seek.
+                self.seek_position = Some((sink.get_pos(), target));
                 self.update_rpc();
             }
             "volume" => {
@@ -1189,13 +1235,14 @@ impl Player {
             "uncensored_settings" => {
                 let settings: crate::uncensored::Settings = serde_json::from_value(a.clone())?;
                 settings.save()?;
-                if !settings.fallback || settings.archive != self.state.uncensored.archive {
-                    self.api.uncensored = None;
-                }
+                let preferred_before = self.current_has_replacement();
                 if settings.archive != self.state.uncensored.archive {
                     self.state.uncensored_archive = None;
+                    self.api.uncensored = None;
                 }
                 self.state.uncensored = settings;
+                self.api.prefer_uncensored = settings.fallback;
+                self.reload_changed_recording(preferred_before);
                 self.eq_control
                     .set_meter(settings.visual == crate::uncensored::Visual::Pulse);
             }

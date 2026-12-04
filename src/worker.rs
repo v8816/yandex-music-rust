@@ -92,6 +92,9 @@ impl Loader {
     }
 
     pub fn prefetch(&self, api: &Api, track: &Track, lossless: bool) {
+        if api.replacement(track.id).is_some() {
+            return;
+        }
         let mut api = api.clone();
         api.uncensored = None;
         let _ = self.prefetches.try_send(Request::Prefetch {
@@ -117,32 +120,26 @@ type Cache = Arc<std::sync::Mutex<VecDeque<Cached>>>;
 fn run(incoming: Receiver<Request>, loaded: Sender<Loaded>, latest: Arc<AtomicU64>, cache: Cache) {
     while let Ok(first) = incoming.recv() {
         let mut play = None;
-        let mut prefetches = Vec::new();
         for request in std::iter::once(first).chain(incoming.try_iter()) {
-            match request {
-                Request::Play {
-                    api,
-                    track,
-                    lossless,
-                    generation,
-                } => {
-                    if generation == latest.load(Ordering::Relaxed) {
-                        play = Some((api, track, lossless, generation));
-                    }
-                }
-                Request::Prefetch {
-                    api,
-                    track,
-                    lossless,
-                } => prefetches.push((api, track, lossless)),
+            if let Request::Play {
+                api,
+                track,
+                lossless,
+                generation,
+            } = request
+                && generation == latest.load(Ordering::Relaxed)
+            {
+                play = Some((api, track, lossless, generation));
             }
         }
         if let Some((api, track, lossless, generation)) = play {
-            if let Some(cached) = take(
-                &mut cache.lock().unwrap_or_else(|e| e.into_inner()),
-                track.id,
-                lossless,
-            ) {
+            if api.replacement(track.id).is_none()
+                && let Some(cached) = take(
+                    &mut cache.lock().unwrap_or_else(|e| e.into_inner()),
+                    track.id,
+                    lossless,
+                )
+            {
                 let _ = loaded.send(Loaded::Stream {
                     generation,
                     audio: cached.audio,

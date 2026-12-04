@@ -6,7 +6,7 @@ use reqwest::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     io::{Read, Write},
     path::PathBuf,
     time::Duration,
@@ -98,7 +98,7 @@ struct Provenance {
 pub(crate) struct Catalog {
     http: Client,
     verified: Result<HashMap<u64, Url>, String>,
-    archive: Option<Result<HashSet<u64>, String>>,
+    archive: Option<Result<HashMap<u64, u64>, String>>,
 }
 
 impl Catalog {
@@ -144,7 +144,7 @@ impl Catalog {
     pub fn archive_status(&self) -> Option<Result<usize, String>> {
         self.archive
             .as_ref()
-            .map(|index| index.as_ref().map(HashSet::len).map_err(Clone::clone))
+            .map(|index| index.as_ref().map(HashMap::len).map_err(Clone::clone))
     }
 
     fn verified_audio(&self, id: u64) -> Option<&Url> {
@@ -152,19 +152,24 @@ impl Catalog {
     }
 
     pub fn contains(&self, id: u64) -> bool {
-        self.verified_audio(id).is_some()
-            || self
-                .archive
-                .as_ref()
-                .is_some_and(|index| index.as_ref().is_ok_and(|ids| ids.contains(&id)))
+        self.verified_audio(id).is_some() || self.archive_file(id).is_some()
+    }
+
+    fn archive_file(&self, id: u64) -> Option<u64> {
+        self.archive.as_ref()?.as_ref().ok()?.get(&id).copied()
     }
 
     pub fn audio(&self, id: u64) -> Result<Response> {
         if let Some(url) = self.verified_audio(id) {
-            return self.get_audio(url.clone());
+            let verified = self.get_audio(url.clone());
+            if verified.is_ok() || self.archive_file(id).is_none() {
+                return verified;
+            }
         }
-        ensure!(self.contains(id), "В каталоге нет записи этого трека");
-        self.get_audio(Url::parse(&format!("{ARCHIVE}tracks/{id}"))?)
+        let file = self
+            .archive_file(id)
+            .ok_or_else(|| anyhow::anyhow!("В каталоге нет записи этого трека"))?;
+        self.get_audio(Url::parse(&format!("{ARCHIVE}tracks/{file}"))?)
     }
 
     fn get_audio(&self, url: Url) -> Result<Response> {
@@ -186,8 +191,12 @@ fn fetch_index(http: &Client, url: &str) -> Result<Vec<u8>> {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ArchiveStorage {
+    #[serde(default)]
     url_template: String,
+    #[serde(default)]
     track_ids: Vec<ArchiveTrack>,
+    #[serde(default)]
+    tracks: HashMap<u64, serde_json::Value>,
 }
 
 #[derive(Deserialize)]
@@ -197,7 +206,7 @@ enum ArchiveTrack {
     Entry { id: u64 },
 }
 
-fn parse_archive(bytes: &[u8]) -> Result<HashSet<u64>> {
+fn parse_archive(bytes: &[u8]) -> Result<HashMap<u64, u64>> {
     #[derive(Deserialize)]
     struct Index {
         sources: Vec<Source>,
@@ -209,17 +218,31 @@ fn parse_archive(bytes: &[u8]) -> Result<HashSet<u64>> {
         tracks_storages: Vec<ArchiveStorage>,
     }
     let index: Index = serde_json::from_slice(bytes)?;
-    Ok(index
+    let storages = index
         .sources
         .into_iter()
         .flat_map(|source| source.tracks_storages)
         .filter(|storage| storage.url_template == ARCHIVE_TEMPLATE)
-        .flat_map(|storage| storage.track_ids)
+        .collect::<Vec<_>>();
+    let mut files = storages
+        .iter()
+        .flat_map(|storage| &storage.track_ids)
         .map(|track| match track {
-            ArchiveTrack::Id(id) | ArchiveTrack::Entry { id } => id,
+            ArchiveTrack::Id(id) | ArchiveTrack::Entry { id } => *id,
         })
         .filter(|id| *id != 0)
-        .collect())
+        .map(|id| (id, id))
+        .collect::<HashMap<_, _>>();
+    for (track, alias) in storages.into_iter().flat_map(|storage| storage.tracks) {
+        let alias = alias.get("url").unwrap_or(&alias);
+        let file = alias.as_u64().or_else(|| alias.as_str()?.parse().ok());
+        if track != 0
+            && let Some(file) = file.filter(|id| files.get(id) == Some(id))
+        {
+            files.entry(track).or_insert(file);
+        }
+    }
+    Ok(files)
 }
 
 fn parse(bytes: &[u8]) -> Result<HashMap<u64, Url>> {
@@ -316,18 +339,18 @@ mod tests {
     }
 
     #[test]
-    fn archive_counts_exact_ids_from_the_audio_storage() {
+    fn archive_resolves_audio_ids_and_numeric_aliases() {
         let index = json!({"sources":[{
             "tracks": {"50": {"title": "Metadata only"}},
             "tracksStorages": [
                 {"urlTemplate": ARCHIVE_TEMPLATE, "trackIds": [1, {"id": 2, "durationMs": 8000}, 1, 0],
-                 "tracks": {"3": 2}},
+                 "tracks": {"3": 2, "5": {"url": "2"}, "6": "https://example.org/2", "7": 99}},
                 {"urlTemplate": "example.org/audio/%%", "trackIds": [4]}
             ]
         }]});
         assert_eq!(
             parse_archive(&serde_json::to_vec(&index).unwrap()).unwrap(),
-            HashSet::from([1, 2])
+            HashMap::from([(1, 1), (2, 2), (3, 2), (5, 2)])
         );
         let previous_settings: Settings = serde_json::from_str(r#"{"fallback":true}"#).unwrap();
         assert!(previous_settings.fallback);

@@ -119,6 +119,7 @@ pub struct Api {
     token: String,
     uid: Option<u64>,
     pub(crate) uncensored: Option<Arc<crate::uncensored::Catalog>>,
+    pub(crate) prefer_uncensored: bool,
 }
 
 #[derive(Deserialize)]
@@ -290,6 +291,7 @@ impl Api {
             token: String::new(),
             uid: None,
             uncensored: None,
+            prefer_uncensored: false,
         })
     }
 
@@ -452,13 +454,7 @@ impl Api {
         )?;
         Ok(tracks
             .into_iter()
-            .filter(|track| {
-                track.available != Some(false)
-                    || self
-                        .uncensored
-                        .as_ref()
-                        .is_some_and(|catalog| catalog.contains(track.id))
-            })
+            .filter(|track| track.available != Some(false) || self.replacement(track.id).is_some())
             .collect())
     }
 
@@ -775,35 +771,38 @@ impl Api {
         Ok(tracks)
     }
 
+    pub(crate) fn replacement(&self, track: u64) -> Option<&crate::uncensored::Catalog> {
+        self.uncensored.as_deref().filter(|catalog| {
+            self.prefer_uncensored && self.uid.is_some() && catalog.contains(track)
+        })
+    }
+
     pub fn stream_audio(
         &self,
         track: u64,
         lossless: bool,
+        keep: impl Fn() -> bool + Clone + Send + 'static,
+    ) -> Result<AudioStream> {
+        ensure!(keep(), "Загрузка трека отменена");
+        if let Some(catalog) = self.replacement(track)
+            && let Ok(audio) = catalog
+                .audio(track)
+                .and_then(|response| Self::buffer_audio(response, "mp3".to_owned(), keep.clone()))
+        {
+            return Ok(audio);
+        }
+        ensure!(keep(), "Загрузка трека отменена");
+        let (url, codec) = self.download_url(track, lossless)?;
+        Self::buffer_audio(self.open_audio(url)?, codec, keep)
+    }
+
+    fn buffer_audio(
+        mut response: reqwest::blocking::Response,
+        codec: String,
         keep: impl Fn() -> bool + Send + 'static,
     ) -> Result<AudioStream> {
-        let native = self
-            .download_url(track, lossless)
-            .and_then(|(url, codec)| Ok((self.open_audio(url)?, codec)));
-        let (mut response, codec) = match native {
-            Ok(stream) => stream,
-            Err(error) => {
-                if self.uid.is_none() || !keep() {
-                    return Err(error);
-                }
-                let Some(catalog) = &self.uncensored else {
-                    return Err(error);
-                };
-                match catalog.audio(track) {
-                    Ok(response) => (response, "mp3".to_owned()),
-                    Err(_) => return Err(error),
-                }
-            }
-        };
-        ensure!(
-            response.content_length().unwrap_or(0) <= MAX_AUDIO,
-            "Аудиофайл слишком большой"
-        );
         let total = response.content_length();
+        ensure!(total.unwrap_or(0) <= MAX_AUDIO, "Аудиофайл слишком большой");
         let buffer = SharedBuffer::new(MAX_AUDIO as usize, total)
             .context("Не удалось создать временный аудиокэш")?;
         buffer.set_patience(stream::PROBE_PATIENCE);
@@ -811,10 +810,7 @@ impl Api {
         let mut chunk = vec![0u8; 64 * 1024];
         let mut downloaded = 0usize;
         while downloaded < prefix {
-            if !keep() {
-                buffer.finish();
-                bail!("Загрузка трека отменена");
-            }
+            ensure!(keep(), "Загрузка трека отменена");
             let read = response.read(&mut chunk)?;
             if read == 0 {
                 break;
@@ -822,12 +818,12 @@ impl Api {
             ensure!(buffer.push(&chunk[..read]), "Аудиофайл слишком большой");
             downloaded += read;
         }
+        ensure!(downloaded > 0, "Источник вернул пустой аудиофайл");
         let tail = buffer.clone();
         thread::spawn(move || {
-            let mut chunk = vec![0u8; 64 * 1024];
             loop {
                 if !keep() {
-                    tail.finish();
+                    tail.fail("Загрузка трека отменена".into());
                     return;
                 }
                 match response.read(&mut chunk) {
@@ -847,6 +843,13 @@ impl Api {
                 }
             }
         });
+        if total.is_none() {
+            buffer.wait_finished();
+            ensure!(
+                buffer.is_complete(),
+                "Не удалось полностью загрузить аудиофайл"
+            );
+        }
         Ok(AudioStream {
             reader: buffer.reader(),
             buffer,

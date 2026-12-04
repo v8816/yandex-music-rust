@@ -1,5 +1,6 @@
+use rodio::{Decoder, decoder::DecoderError};
 use std::{
-    io::{self, Read, Seek, SeekFrom, Write},
+    io::{self, BufReader, Read, Seek, SeekFrom, Write},
     sync::{
         Arc, Condvar, Mutex,
         atomic::{AtomicU64, Ordering},
@@ -108,6 +109,13 @@ impl SharedBuffer {
             .unwrap_or(false)
     }
 
+    pub fn byte_len(&self) -> Option<u64> {
+        self.total.or_else(|| {
+            let state = self.state.lock().ok()?;
+            (state.finished && state.error.is_none()).then_some(state.len as u64)
+        })
+    }
+
     pub fn wait_finished(&self) {
         let Ok(mut state) = self.state.lock() else {
             return;
@@ -128,6 +136,15 @@ pub struct Reader {
 }
 
 impl Reader {
+    pub fn decoder(self) -> Result<Decoder<BufReader<Self>>, DecoderError> {
+        let length = self.buffer.byte_len();
+        let builder = Decoder::builder().with_data(BufReader::new(self));
+        match length {
+            Some(bytes) => builder.with_byte_len(bytes).build(),
+            None => builder.build(),
+        }
+    }
+
     pub fn buffer(&self) -> &Arc<SharedBuffer> {
         &self.buffer
     }
@@ -198,7 +215,7 @@ impl Seek for Reader {
                 (current + delta).max(0) as u64
             }
             SeekFrom::End(delta) => {
-                let Some(total) = self.buffer.total else {
+                let Some(total) = self.buffer.byte_len() else {
                     return Err(io::Error::other("Размер аудиофайла неизвестен"));
                 };
                 (total as i64 + delta).max(0) as u64
@@ -213,8 +230,8 @@ impl Seek for Reader {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rodio::Decoder;
-    use std::{io::BufReader, thread};
+    use rodio::Source;
+    use std::thread;
 
     fn wav(seconds: u32) -> Vec<u8> {
         let rate = 8000u32;
@@ -279,6 +296,25 @@ mod tests {
     }
 
     #[test]
+    fn completed_stream_without_content_length_can_seek_backwards() {
+        let data = wav(2);
+        let buffer = SharedBuffer::new(data.len(), None).unwrap();
+        assert!(buffer.push(&data));
+        assert_eq!(buffer.byte_len(), None);
+        buffer.finish();
+        assert_eq!(
+            buffer.reader().seek(SeekFrom::End(0)).unwrap(),
+            data.len() as u64
+        );
+
+        let mut decoder = buffer.reader().decoder().unwrap();
+        decoder.try_seek(Duration::from_secs(1)).unwrap();
+        assert!(decoder.next().is_some());
+        decoder.try_seek(Duration::from_millis(100)).unwrap();
+        assert!(decoder.next().is_some());
+    }
+
+    #[test]
     fn stalled_loading_reports_an_error() {
         let buffer = SharedBuffer::new(1024, Some(10)).unwrap();
         buffer.set_patience(Duration::from_millis(20));
@@ -304,7 +340,8 @@ mod tests {
         buffer.push(&data[..split]);
         buffer.set_patience(Duration::from_secs(5));
 
-        let decoder = Decoder::try_from(BufReader::new(reader))
+        let decoder = reader
+            .decoder()
             .unwrap_or_else(|error| panic!("wav не читается: {error}"));
         let feeder = {
             let buffer = buffer.clone();

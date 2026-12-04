@@ -150,6 +150,7 @@ pub(crate) struct App {
     status: String,
     mini: bool,
     seek: Option<(u64, f64)>,
+    seek_target: Option<(u64, f64)>,
     volume_target: Option<f32>,
     volume_sent: Option<f32>,
     equalizer_open: bool,
@@ -298,6 +299,7 @@ impl App {
             status: String::new(),
             mini: false,
             seek: None,
+            seek_target: None,
             volume_target: None,
             volume_sent: None,
             equalizer_open: false,
@@ -967,7 +969,7 @@ impl App {
                     ui.add_space(4.0);
                     ui.add_enabled_ui(!busy, |ui| {
                         changed |= ui
-                            .checkbox(&mut settings.fallback, "Искать замену недоступным трекам")
+                            .checkbox(&mut settings.fallback, "Предпочитать версии без цензуры")
                             .changed();
                         changed |= ui
                             .checkbox(&mut settings.archive, "Использовать архив FckCensorData")
@@ -2184,10 +2186,19 @@ impl App {
         if s.loading || self.seek.is_some_and(|(id, _)| id != s.playback_id) {
             self.seek = None;
         }
+        if s.loading
+            || self.seek_target.is_some_and(|(id, _)| id != s.playback_id)
+            || !self.pending.iter().any(|(name, _)| name == "seek")
+        {
+            self.seek_target = None;
+        }
         ui.horizontal(|ui| {
             let width = ui.available_width();
             let gap = ui.spacing().item_spacing.x;
-            let position = self.seek.map_or(s.position, |(_, seconds)| seconds);
+            let position = self
+                .seek
+                .or(self.seek_target)
+                .map_or(s.position, |(_, seconds)| seconds);
             time_label(ui, position);
             ui.spacing_mut().slider_width = (width - 2.0 * (TIME_LABEL_WIDTH + gap)).max(1.0);
             let mut target = position.clamp(0.0, s.duration);
@@ -2209,6 +2220,7 @@ impl App {
                     "seek",
                     json!({"seconds":target, "playback_id":s.playback_id}),
                 );
+                self.seek_target = Some((s.playback_id, target));
                 self.seek = None;
             }
             time_label(ui, s.duration);
@@ -2480,80 +2492,91 @@ impl App {
         let mut open = self.equalizer_open;
         let mut commit = false;
         let mut dragging = false;
+        let screen = ctx.content_rect();
+        let bottom = if self.mini || screen.height() < 360.0 {
+            5.0
+        } else {
+            108.0
+        };
+        let width = (screen.width() - 24.0).clamp(1.0, 310.0);
         egui::Window::new("Эквалайзер")
             .open(&mut open)
-            .resizable(false)
+            .auto_sized()
+            .default_width(width)
             .collapsible(false)
-            .scroll([true, true])
-            .anchor(
-                egui::Align2::CENTER_BOTTOM,
-                egui::vec2(0.0, if self.mini { -5.0 } else { -108.0 }),
-            )
+            .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -bottom))
             .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    commit |= ui.checkbox(&mut self.eq_draft.enabled, "Включён").changed();
-                    let preset_name = PRESETS
-                        .iter()
-                        .find(|(_, gains)| *gains == self.eq_draft.gains)
-                        .map_or("Вручную", |(name, _)| *name);
-                    egui::ComboBox::from_id_salt("equalizer_preset")
-                        .selected_text(preset_name)
-                        .width(132.0)
-                        .show_ui(ui, |ui| {
-                            for (name, gains) in PRESETS {
-                                if ui
-                                    .selectable_label(gains == self.eq_draft.gains, name)
-                                    .clicked()
-                                {
-                                    self.eq_draft.gains = gains;
-                                    self.eq_draft.enabled = true;
-                                    commit = true;
-                                }
+                ScrollArea::both()
+                    .max_width(width)
+                    .max_height((screen.height() - bottom - 50.0).max(1.0))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            commit |= ui.checkbox(&mut self.eq_draft.enabled, "Включён").changed();
+                            let preset_name = PRESETS
+                                .iter()
+                                .find(|(_, gains)| *gains == self.eq_draft.gains)
+                                .map_or("Вручную", |(name, _)| *name);
+                            egui::ComboBox::from_id_salt("equalizer_preset")
+                                .selected_text(preset_name)
+                                .width(132.0)
+                                .show_ui(ui, |ui| {
+                                    for (name, gains) in PRESETS {
+                                        if ui
+                                            .selectable_label(gains == self.eq_draft.gains, name)
+                                            .clicked()
+                                        {
+                                            self.eq_draft.gains = gains;
+                                            self.eq_draft.enabled = true;
+                                            commit = true;
+                                        }
+                                    }
+                                });
+                        });
+                        ui.separator();
+                        ui.horizontal_top(|ui| {
+                            ui.spacing_mut().item_spacing.x = 9.0;
+                            for (index, (hz, gain)) in
+                                FREQUENCIES.iter().zip(&mut self.eq_draft.gains).enumerate()
+                            {
+                                ui.push_id(index, |ui| {
+                                    ui.allocate_ui_with_layout(
+                                        egui::vec2(51.0, 0.0),
+                                        Layout::top_down(Align::Center),
+                                        |ui| {
+                                            ui.set_width(51.0);
+                                            ui.spacing_mut().slider_width =
+                                                if self.mini { 68.0 } else { 114.0 };
+                                            ui.add_sized(
+                                                [48.0, 20.0],
+                                                egui::Label::new(
+                                                    RichText::new(format!("{gain:+} дБ"))
+                                                        .monospace()
+                                                        .size(12.0),
+                                                ),
+                                            );
+                                            let slider = ui.add(
+                                                Slider::new(gain, -12..=12)
+                                                    .vertical()
+                                                    .show_value(false),
+                                            );
+                                            dragging |= slider.dragged();
+                                            if slider.drag_stopped()
+                                                || (slider.changed() && !slider.dragged())
+                                            {
+                                                self.eq_draft.enabled = true;
+                                                commit = true;
+                                            }
+                                            ui.small(if *hz >= 1000.0 {
+                                                format!("{} кГц", *hz as u32 / 1000)
+                                            } else {
+                                                format!("{} Гц", *hz as u32)
+                                            });
+                                        },
+                                    );
+                                });
                             }
                         });
-                });
-                ui.separator();
-                ui.horizontal_top(|ui| {
-                    ui.spacing_mut().item_spacing.x = 9.0;
-                    for (index, (hz, gain)) in
-                        FREQUENCIES.iter().zip(&mut self.eq_draft.gains).enumerate()
-                    {
-                        ui.push_id(index, |ui| {
-                            ui.allocate_ui_with_layout(
-                                egui::vec2(51.0, 0.0),
-                                Layout::top_down(Align::Center),
-                                |ui| {
-                                    ui.set_width(51.0);
-                                    ui.spacing_mut().slider_width =
-                                        if self.mini { 68.0 } else { 114.0 };
-                                    ui.add_sized(
-                                        [48.0, 20.0],
-                                        egui::Label::new(
-                                            RichText::new(format!("{gain:+} дБ"))
-                                                .monospace()
-                                                .size(12.0),
-                                        ),
-                                    );
-                                    let slider = ui.add(
-                                        Slider::new(gain, -12..=12).vertical().show_value(false),
-                                    );
-                                    dragging |= slider.dragged();
-                                    if slider.drag_stopped()
-                                        || (slider.changed() && !slider.dragged())
-                                    {
-                                        self.eq_draft.enabled = true;
-                                        commit = true;
-                                    }
-                                    ui.small(if *hz >= 1000.0 {
-                                        format!("{} кГц", *hz as u32 / 1000)
-                                    } else {
-                                        format!("{} Гц", *hz as u32)
-                                    });
-                                },
-                            );
-                        });
-                    }
-                });
+                    });
             });
         self.equalizer_open = open;
         self.eq_dragging = dragging;
@@ -3519,6 +3542,70 @@ mod tests {
 
 #[cfg(test)]
 mod card_layout_tests {
+    #[test]
+    fn equalizer_height_follows_its_content() {
+        for (height, mini) in [(640.0, false), (240.0, true)] {
+            let ctx = Context::default();
+            let mut app = App::new_internal(&ctx, false, None);
+            app.equalizer_open = true;
+            app.mini = mini;
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(560.0, height));
+            let frame = || egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            };
+            for _ in 0..3 {
+                let _ = ctx.run(frame(), |ctx| app.equalizer_window(ctx, Default::default()));
+            }
+            let output = ctx.run(frame(), |ctx| app.equalizer_window(ctx, Default::default()));
+            let bounds = ctx
+                .memory(|memory| memory.area_rect(egui::Id::new("Эквалайзер")))
+                .unwrap();
+            let mut labels = Vec::new();
+            for shape in output.shapes {
+                text_shapes(&shape.shape, &mut labels);
+            }
+            let (_, _, last) = labels.iter().find(|(text, _, _)| text == "12 кГц").unwrap();
+            assert!(screen.contains_rect(bounds), "{bounds:?}");
+            assert!(
+                (0.0..=24.0).contains(&(bounds.bottom() - last.bottom())),
+                "{bounds:?}, {last:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn progress_uses_requested_position_until_the_player_answers() {
+        let ctx = Context::default();
+        let mut app = App::new_internal(&ctx, false, None);
+        let (_reply, rx) = std::sync::mpsc::channel();
+        app.pending.push(("seek".into(), rx));
+        app.seek_target = Some((1, 75.0));
+        let mut state = Snapshot {
+            position: 12.0,
+            duration: 120.0,
+            playback_id: 1,
+            ..Snapshot::default()
+        };
+        let mut shown = || {
+            let frame = ctx.run(Default::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| app.progress(ui, &state));
+            });
+            let mut labels = Vec::new();
+            for shape in frame.shapes {
+                text_shapes(&shape.shape, &mut labels);
+            }
+            labels
+        };
+        assert!(shown().iter().any(|(text, _, _)| text == "1:15"));
+        app.pending.clear();
+        state.position = 75.0;
+        let _ = ctx.run(Default::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| app.progress(ui, &state));
+        });
+        assert!(app.seek_target.is_none());
+    }
+
     #[test]
     fn settings_can_be_clicked_after_scrolling_short_navigation() {
         let ctx = Context::default();
