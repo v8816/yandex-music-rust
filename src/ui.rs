@@ -24,6 +24,16 @@ const YELLOW: Color32 = Color32::from_rgb(255, 220, 60);
 const MIN_VOLUME_DB: f32 = -60.0;
 const SURFACE: Color32 = Color32::from_rgb(27, 27, 30);
 const MUTED: Color32 = Color32::from_gray(167);
+const SHORTCUT_MODIFIER: &str = if cfg!(target_os = "macos") {
+    "⌘"
+} else {
+    "Ctrl"
+};
+
+fn shortcut_modifier(modifiers: egui::Modifiers) -> bool {
+    modifiers.ctrl || (cfg!(target_os = "macos") && modifiers.mac_cmd)
+}
+
 type WaveMoodGroup = (&'static str, &'static [(&'static str, &'static str)]);
 const WAVE_MOODS: &[WaveMoodGroup] = &[
     (
@@ -159,8 +169,9 @@ pub(crate) struct App {
     media: Option<MediaKeys>,
     media_error: String,
     text_focus: bool,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     tray: Option<crate::desktop::Tray>,
+    #[cfg(windows)]
     quitting: bool,
     #[cfg(windows)]
     updates: UpdateUi,
@@ -190,16 +201,18 @@ pub fn run() -> anyhow::Result<()> {
             ..Default::default()
         },
         Box::new(|cc| {
-            let mut window = None;
             #[cfg(windows)]
-            {
+            let window = {
                 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-                if let Ok(handle) = cc.window_handle()
-                    && let RawWindowHandle::Win32(handle) = handle.as_raw()
-                {
-                    window = Some(handle.hwnd.get());
-                }
-            }
+                cc.window_handle()
+                    .ok()
+                    .and_then(|handle| match handle.as_raw() {
+                        RawWindowHandle::Win32(handle) => Some(handle.hwnd.get()),
+                        _ => None,
+                    })
+            };
+            #[cfg(not(windows))]
+            let window = None;
             Ok(Box::new(App::new_internal(&cc.egui_ctx, true, window)))
         }),
     )
@@ -261,7 +274,7 @@ impl App {
             let (tx, _) = std::sync::mpsc::sync_channel(1);
             (tx, Arc::new(Mutex::new(Snapshot::default())))
         };
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         let tray = if connect {
             crate::desktop::Tray::new(ctx, tx.clone(), state.clone())
         } else {
@@ -308,8 +321,9 @@ impl App {
             media: None,
             media_error: String::new(),
             text_focus: false,
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             tray,
+            #[cfg(windows)]
             quitting: false,
             #[cfg(windows)]
             updates: UpdateUi::Idle,
@@ -329,7 +343,7 @@ impl App {
         match media::start(app.tx.clone(), app.state.clone()) {
             Some(keys) => app.media = Some(keys),
             None => {
-                app.media_error = "Не удалось перехватить мультимедийные клавиши".into();
+                app.media_error = "Не удалось включить мультимедийные клавиши".into();
             }
         }
         if let Ok(token) = std::env::var("YANDEX_MUSIC_TOKEN") {
@@ -338,9 +352,7 @@ impl App {
             match auth::read() {
                 Ok(Some(token)) => app.send("login", json!({"token":token})),
                 Ok(None) => {}
-                Err(_) => {
-                    app.account_status = "Не удалось прочитать сохранённую сессию Windows".into()
-                }
+                Err(_) => app.account_status = "Не удалось прочитать сохранённую сессию".into(),
             }
         }
         if crate::uncensored::Settings::load().fallback {
@@ -480,7 +492,7 @@ impl App {
                         self.callback_url.clear();
                         self.browser_login = None;
                         self.account_status = if v["storage_warning"].is_string() {
-                            "Вход выполнен. Windows не удалось обновить сохранённую сессию.".into()
+                            "Вход выполнен. Не удалось обновить сохранённую сессию.".into()
                         } else {
                             "Вход выполнен".into()
                         };
@@ -600,7 +612,11 @@ impl App {
             ]
             .into_iter()
             .find(|&key| input.key_pressed(key));
-            (input.modifiers.ctrl, input.modifiers.shift, pressed)
+            (
+                shortcut_modifier(input.modifiers),
+                input.modifiers.shift,
+                pressed,
+            )
         });
         if pressed == Some(Key::Space) && ctx.memory(|m| m.focused().is_some()) {
             return;
@@ -695,13 +711,13 @@ impl App {
                 if browser_opened {
                     self.start_browser_login(ui.ctx());
                 }
-                ui.checkbox(&mut self.remember, "Запомнить меня на этом ПК");
+                ui.checkbox(&mut self.remember, "Запомнить меня на этом компьютере");
                 if let Some(login) = &self.browser_login {
-                    ui.small("Подтвердите вход в браузере. На открывшейся странице нажмите Ctrl+L и Ctrl+C, затем вставьте адрес сюда.");
+                    ui.small(format!("Подтвердите вход в браузере. На открывшейся странице нажмите {SHORTCUT_MODIFIER}+L и {SHORTCUT_MODIFIER}+C, затем вставьте адрес сюда."));
                     let field = ui.add(TextEdit::singleline(&mut self.callback_url)
                         .password(true)
                         .desired_width(f32::INFINITY)
-                        .hint_text("Вставьте адрес после входа (Ctrl+V)"));
+                        .hint_text(format!("Вставьте адрес после входа ({SHORTCUT_MODIFIER}+V)")));
                     if browser_opened {
                         field.request_focus();
                     }
@@ -765,10 +781,10 @@ impl App {
             card().show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.label(RichText::new("Воспроизведение").size(18.0).strong());
-                ui.small(
-                    "Пробел — плей/пауза, Ctrl+←/→ — треки, Ctrl+Shift+←/→ — ±10 с, \
-                     Ctrl+↑/↓ — громкость.",
-                );
+                ui.small(format!(
+                    "Пробел — плей/пауза, {SHORTCUT_MODIFIER}+←/→ — треки, \
+                     {SHORTCUT_MODIFIER}+Shift+←/→ — ±10 с, {SHORTCUT_MODIFIER}+↑/↓ — громкость."
+                ));
                 if ui.button("Открыть эквалайзер").clicked() {
                     self.equalizer_open = true;
                 }
@@ -792,7 +808,8 @@ impl App {
                         match media::start(self.tx.clone(), self.state.clone()) {
                             Some(keys) => self.media = Some(keys),
                             None => {
-                                self.media_error = "Не удалось перехватить клавиши".into();
+                                self.media_error =
+                                    "Не удалось включить мультимедийные клавиши".into();
                             }
                         }
                     } else {
@@ -917,6 +934,16 @@ impl App {
                 if let UpdateUi::Status(message) = &self.updates {
                     ui.small(message);
                 }
+            });
+            #[cfg(target_os = "macos")]
+            card().show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.heading("Обновления");
+                ui.label(format!("Версия {}", env!("APP_VERSION")));
+                ui.hyperlink_to(
+                    "Открыть выпуски на GitHub",
+                    "https://github.com/v8816/yandex-music-rust/releases",
+                );
             });
         });
     }
@@ -2685,6 +2712,11 @@ impl App {
                 ctx.send_viewport_cmd(ViewportCommand::Visible(false));
             }
         }
+        #[cfg(target_os = "macos")]
+        if self.tray.is_some() && ctx.input(|i| i.viewport().close_requested()) {
+            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
+        }
         self.poll();
         self.covers.poll(ctx);
         let snapshot = self.state.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -2697,7 +2729,7 @@ impl App {
             input.events.iter().any(|event| {
                 matches!(event, egui::Event::Key { key: Key::K, pressed: true, modifiers, .. }
                 | egui::Event::Key { physical_key: Some(Key::K), pressed: true, modifiers, .. }
-                if modifiers.ctrl)
+                if shortcut_modifier(*modifiers))
             })
         });
         if !self.mini && search_shortcut {
@@ -2710,7 +2742,7 @@ impl App {
         self.shortcuts(ctx, &snapshot);
         self.text_focus = false;
         let zoom = ctx.input(|i| {
-            if !i.modifiers.ctrl {
+            if !shortcut_modifier(i.modifiers) {
                 return None;
             }
             [Key::Equals, Key::Minus, Key::Num0]

@@ -1,9 +1,18 @@
+#[cfg(not(target_os = "macos"))]
 use crate::player::{Job, Snapshot};
+#[cfg(windows)]
 use serde_json::json;
+#[cfg(not(target_os = "macos"))]
 use std::sync::{Arc, mpsc::SyncSender};
 
 #[cfg(windows)]
 pub use platform::{MediaKeys, start};
+
+#[cfg(target_os = "macos")]
+#[path = "macos_media.rs"]
+mod macos;
+#[cfg(target_os = "macos")]
+pub use macos::{MediaKeys, start, update};
 
 #[cfg(windows)]
 mod platform {
@@ -223,10 +232,10 @@ mod platform {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 pub struct MediaKeys;
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn start(_: SyncSender<Job>, _: Arc<std::sync::Mutex<Snapshot>>) -> Option<MediaKeys> {
     None
 }

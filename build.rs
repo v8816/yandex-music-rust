@@ -1,9 +1,19 @@
 fn main() {
     println!("cargo:rerun-if-changed=assets/app.ico");
+    println!("cargo:rerun-if-changed=src/macos_platform.m");
     // Cargo stores the Windows revision as numeric SemVer build metadata.
     let version = env!("CARGO_PKG_VERSION").replace('+', ".");
     println!("cargo:rustc-env=APP_VERSION={version}");
-    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+    let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap();
+    if target_os == "macos" {
+        cc::Build::new()
+            .file("src/macos_platform.m")
+            .flags(["-fobjc-arc", "-fblocks"])
+            .compile("macos_platform");
+        println!("cargo:rustc-link-lib=framework=AppKit");
+        println!("cargo:rustc-link-lib=framework=MediaPlayer");
+    }
+    if target_os == "windows" {
         let mut parts = [0u16; 4];
         for (index, part) in version.split('.').enumerate() {
             parts[index] = part.parse().expect("numeric Windows version component");

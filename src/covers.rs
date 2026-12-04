@@ -260,6 +260,7 @@ impl Covers {
     }
 }
 
+#[cfg(any(windows, test))]
 pub(crate) fn cover_url(uri: &str) -> Option<Url> {
     cover_url_result(uri).ok()
 }

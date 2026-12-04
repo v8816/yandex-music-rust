@@ -30,3 +30,54 @@ jobs:
             target/installer/*-Windows-x64.exe
             target/installer/*-Windows-x64.exe.sha256
           if-no-files-found: error
+
+  macos-tests:
+    name: macOS (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "12.0"
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            runner: macos-15
+            target: aarch64-apple-darwin
+          - arch: x86_64
+            runner: macos-15-intel
+            target: x86_64-apple-darwin
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+      - name: Clippy
+        run: cargo clippy --locked --target "${{ matrix.target }}" --all-targets -- -D warnings
+      - name: Тесты
+        run: cargo test --locked --target "${{ matrix.target }}"
+
+  macos-package:
+    name: macOS Universal
+    runs-on: macos-15
+    needs: macos-tests
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin, x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: macos-universal-release
+      - name: Пакет macOS
+        run: ./packaging/build-macos-app.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: yandex-music-rust-macos-universal
+          path: |
+            target/macos/*-macOS-universal.zip
+            target/macos/*-macOS-universal.zip.sha256
+          if-no-files-found: error

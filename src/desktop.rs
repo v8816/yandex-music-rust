@@ -30,13 +30,31 @@ pub fn icon() -> egui::IconData {
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub struct Tray {
     _icon: tray_icon::TrayIcon,
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn show_player(ctx: &egui::Context) {
+    #[cfg(windows)]
+    restore_windows_window();
+    #[cfg(target_os = "macos")]
+    {
+        unsafe extern "C" {
+            fn ymr_show_player_window();
+        }
+        // The menu callback runs on the AppKit thread, including when the window is minimized.
+        unsafe { ymr_show_player_window() };
+    }
+    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+    ctx.request_repaint();
+}
+
+#[cfg(windows)]
+fn restore_windows_window() {
     use windows::Win32::{
         Foundation::{BOOL, HWND, LPARAM},
         UI::WindowsAndMessaging::{
@@ -68,13 +86,9 @@ fn show_player(ctx: &egui::Context) {
             let _ = SetForegroundWindow(window);
         }
     }
-    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-    ctx.request_repaint();
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 impl Tray {
     pub fn new(
         ctx: &egui::Context,
@@ -82,7 +96,7 @@ impl Tray {
         state: std::sync::Arc<std::sync::Mutex<crate::player::Snapshot>>,
     ) -> Option<Self> {
         use tray_icon::{
-            Icon, TrayIconBuilder, TrayIconEvent,
+            Icon, TrayIconBuilder,
             menu::{Menu, MenuEvent, MenuItem},
         };
         let menu = Menu::new();
@@ -92,12 +106,23 @@ impl Tray {
         let quit = MenuItem::new("Выйти", true, None);
         menu.append_items(&[&show, &play, &next, &quit]).ok()?;
         let data = icon();
-        let icon = TrayIconBuilder::new()
+        #[cfg(target_os = "macos")]
+        let data = {
+            let mut data = data;
+            for rgba in data.rgba.as_chunks_mut::<4>().0 {
+                if rgba[0] != 24 {
+                    rgba[3] = 0;
+                }
+            }
+            data
+        };
+        let builder = TrayIconBuilder::new()
             .with_tooltip("Яндекс Музыка · Rust")
             .with_icon(Icon::from_rgba(data.rgba, data.width, data.height).ok()?)
-            .with_menu(Box::new(menu))
-            .build()
-            .ok()?;
+            .with_menu(Box::new(menu));
+        #[cfg(target_os = "macos")]
+        let builder = builder.with_icon_as_template(true);
+        let icon = builder.build().ok()?;
         let (show, play, next, quit) = (
             show.id().clone(),
             play.id().clone(),
@@ -125,12 +150,16 @@ impl Tray {
             }
             context.request_repaint();
         }));
-        let context = ctx.clone();
-        TrayIconEvent::set_event_handler(Some(move |event| {
-            if matches!(event, TrayIconEvent::DoubleClick { .. }) {
-                show_player(&context);
-            }
-        }));
+        #[cfg(windows)]
+        {
+            use tray_icon::TrayIconEvent;
+            let context = ctx.clone();
+            TrayIconEvent::set_event_handler(Some(move |event| {
+                if matches!(event, TrayIconEvent::DoubleClick { .. }) {
+                    show_player(&context);
+                }
+            }));
+        }
         Some(Self { _icon: icon })
     }
 }
