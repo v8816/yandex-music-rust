@@ -23,10 +23,10 @@ if (-not $OutputDirectory) {
 $PlayerExe = (Resolve-Path -LiteralPath $PlayerExe).Path
 
 $manifest = Get-Content -LiteralPath (Join-Path $repo 'Cargo.toml') -Raw
-if ($manifest -notmatch '(?m)^version\s*=\s*"(?<version>\d+\.\d+\.\d+)"') {
+if ($manifest -notmatch '(?m)^version\s*=\s*"(?<version>\d+\.\d+\.\d+(?:\+\d+)?)"') {
     throw 'Could not read the player version from Cargo.toml.'
 }
-$version = $Matches.version
+$version = $Matches.version.Replace('+', '.')
 $assetName = "YandexMusicRust-$version-Windows-x64"
 $binaryVersion = (Get-Item -LiteralPath $PlayerExe).VersionInfo.ProductVersion
 if ($binaryVersion -ne $version) {
