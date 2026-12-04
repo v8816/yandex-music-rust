@@ -310,7 +310,7 @@ pub fn stdio(port: u16, token: &str) -> Result<()> {
                     .pointer("/params/protocolVersion")
                     .and_then(Value::as_str)
                     .unwrap_or("2025-11-25");
-                json!({"protocolVersion":version,"serverInfo":{"name":"yandex-music-rust","version":env!("CARGO_PKG_VERSION")},"capabilities":{"tools":{}}})
+                json!({"protocolVersion":version,"serverInfo":{"name":"yandex-music-rust","version":env!("APP_VERSION")},"capabilities":{"tools":{}}})
             }
             "ping" => json!({}),
             "tools/list" if initialized => json!({"tools":tools()}),

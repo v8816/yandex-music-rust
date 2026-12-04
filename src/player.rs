@@ -78,9 +78,9 @@ pub struct Snapshot {
     #[serde(skip, default)]
     pub(crate) uncensored: crate::uncensored::Settings,
     #[serde(skip, default)]
-    pub(crate) uncensored_count: Option<usize>,
+    pub(crate) uncensored_verified: Option<Result<usize, String>>,
     #[serde(skip, default)]
-    pub(crate) uncensored_archive_count: Option<usize>,
+    pub(crate) uncensored_archive: Option<Result<usize, String>>,
     #[serde(skip, default)]
     pub(crate) audio_peak: f32,
     #[serde(skip, default)]
@@ -888,12 +888,12 @@ impl Player {
         };
         let (_, reply) = self.catalog_refresh.take().unwrap();
         let result = response.map(|catalog| {
-            let archive_count = catalog.archive_len();
-            if archive_count.is_some() != self.state.uncensored.archive {
+            let archive_status = catalog.archive_status();
+            if archive_status.is_some() != self.state.uncensored.archive {
                 return json!({"ok": true});
             }
-            self.state.uncensored_count = Some(catalog.len());
-            self.state.uncensored_archive_count = archive_count;
+            self.state.uncensored_verified = Some(catalog.verified_status());
+            self.state.uncensored_archive = archive_status;
             if self.state.uncensored.fallback {
                 self.api.uncensored = Some(Arc::new(catalog));
             }
@@ -1193,7 +1193,7 @@ impl Player {
                     self.api.uncensored = None;
                 }
                 if settings.archive != self.state.uncensored.archive {
-                    self.state.uncensored_archive_count = None;
+                    self.state.uncensored_archive = None;
                 }
                 self.state.uncensored = settings;
                 self.eq_control

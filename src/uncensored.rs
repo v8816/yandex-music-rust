@@ -1,4 +1,4 @@
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use reqwest::{
     Url,
     blocking::{Client, Response},
@@ -97,48 +97,70 @@ struct Provenance {
 
 pub(crate) struct Catalog {
     http: Client,
-    entries: HashMap<u64, Url>,
-    archive: Option<HashSet<u64>>,
+    verified: Result<HashMap<u64, Url>, String>,
+    archive: Option<Result<HashSet<u64>, String>>,
 }
 
 impl Catalog {
     pub fn fetch(use_archive: bool) -> Result<Self> {
         let http = Client::builder()
-            .user_agent(concat!("YandexMusicRust/", env!("CARGO_PKG_VERSION")))
+            .user_agent(concat!("YandexMusicRust/", env!("APP_VERSION")))
             .redirect(Policy::none())
             .connect_timeout(Duration::from_secs(5))
             .timeout(Duration::from_secs(20))
             .build()?;
-        let entries = parse(&fetch_index(&http, format!("{DATA}catalog.json"))?)
-            .context("Проверенный каталог недоступен")?;
-        let archive = use_archive
-            .then(|| {
-                let bytes = fetch_index(&http, format!("{ARCHIVE}list_v2.json"))?;
-                parse_archive(&bytes)
-            })
-            .transpose()
-            .context("Архив FckCensorData недоступен")?;
-        Ok(Self {
+        Ok(Self::fetch_indexes(
             http,
-            entries,
+            &format!("{DATA}catalog.json"),
+            use_archive
+                .then(|| format!("{ARCHIVE}list_v2.json"))
+                .as_deref(),
+        ))
+    }
+
+    fn fetch_indexes(http: Client, verified_url: &str, archive_url: Option<&str>) -> Self {
+        let verified = fetch_index(&http, verified_url)
+            .and_then(|bytes| parse(&bytes))
+            .map_err(|error| error.to_string());
+        let archive = archive_url.map(|url| {
+            fetch_index(&http, url)
+                .and_then(|bytes| parse_archive(&bytes))
+                .map_err(|error| error.to_string())
+        });
+        Self {
+            http,
+            verified,
             archive,
-        })
+        }
     }
 
-    pub fn len(&self) -> usize {
-        self.entries.len()
+    pub fn verified_status(&self) -> Result<usize, String> {
+        self.verified
+            .as_ref()
+            .map(HashMap::len)
+            .map_err(Clone::clone)
     }
 
-    pub fn archive_len(&self) -> Option<usize> {
-        self.archive.as_ref().map(HashSet::len)
+    pub fn archive_status(&self) -> Option<Result<usize, String>> {
+        self.archive
+            .as_ref()
+            .map(|index| index.as_ref().map(HashSet::len).map_err(Clone::clone))
+    }
+
+    fn verified_audio(&self, id: u64) -> Option<&Url> {
+        self.verified.as_ref().ok()?.get(&id)
     }
 
     pub fn contains(&self, id: u64) -> bool {
-        self.entries.contains_key(&id) || self.archive.as_ref().is_some_and(|ids| ids.contains(&id))
+        self.verified_audio(id).is_some()
+            || self
+                .archive
+                .as_ref()
+                .is_some_and(|index| index.as_ref().is_ok_and(|ids| ids.contains(&id)))
     }
 
     pub fn audio(&self, id: u64) -> Result<Response> {
-        if let Some(url) = self.entries.get(&id) {
+        if let Some(url) = self.verified_audio(id) {
             return self.get_audio(url.clone());
         }
         ensure!(self.contains(id), "В каталоге нет записи этого трека");
@@ -152,7 +174,7 @@ impl Catalog {
     }
 }
 
-fn fetch_index(http: &Client, url: String) -> Result<Vec<u8>> {
+fn fetch_index(http: &Client, url: &str) -> Result<Vec<u8>> {
     let response = http.get(url).send()?.error_for_status()?;
     ensure!(response.status().is_success(), "Каталог не ответил");
     let mut bytes = Vec::new();
@@ -241,6 +263,57 @@ fn parse(bytes: &[u8]) -> Result<HashMap<u64, Url>> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn archive_loads_when_verified_catalog_returns_404() {
+        use std::{
+            io::{BufRead, BufReader},
+            net::TcpListener,
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let root = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let archive = json!({"sources":[{"tracksStorages":[
+                {"urlTemplate": ARCHIVE_TEMPLATE, "trackIds": [42]}
+            ]}]});
+            let archive_body = archive.to_string();
+            for (path, status, body) in [
+                ("/verified", "404 Not Found", ""),
+                ("/archive", "200 OK", archive_body.as_str()),
+            ] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(&mut stream);
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                assert!(line.starts_with(&format!("GET {path} ")));
+                while !line.is_empty() && line != "\r\n" {
+                    line.clear();
+                    reader.read_line(&mut line).unwrap();
+                }
+                write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            }
+        });
+        let http = Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(3))
+            .build()
+            .unwrap();
+        let catalog = Catalog::fetch_indexes(
+            http,
+            &format!("{root}/verified"),
+            Some(&format!("{root}/archive")),
+        );
+        assert!(catalog.verified_status().unwrap_err().contains("404"));
+        assert_eq!(catalog.archive_status().unwrap().unwrap(), 1);
+        assert!(catalog.contains(42));
+        server.join().unwrap();
+    }
 
     #[test]
     fn archive_counts_exact_ids_from_the_audio_storage() {

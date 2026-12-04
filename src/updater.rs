@@ -59,11 +59,8 @@ struct Asset {
     digest: Option<String>,
 }
 
-fn version_parts(version: &str) -> Option<[u32; 3]> {
-    let parts: Vec<_> = version.split('.').collect();
-    let [major, minor, patch] = parts.as_slice() else {
-        return None;
-    };
+fn version_parts(version: &str) -> Option<[u32; 4]> {
+    let mut parts = version.split('.');
     let parse = |s: &str| {
         if s.is_empty() || !s.bytes().all(|c| c.is_ascii_digit()) {
             return None;
@@ -71,7 +68,24 @@ fn version_parts(version: &str) -> Option<[u32; 3]> {
         let number: u32 = s.parse().ok()?;
         (s == number.to_string()).then_some(number)
     };
-    Some([parse(major)?, parse(minor)?, parse(patch)?])
+    let major = parse(parts.next()?)?;
+    let minor = parse(parts.next()?)?;
+    let patch = parse(parts.next()?)?;
+    let revision = parse(parts.next().unwrap_or("0"))?;
+    parts
+        .next()
+        .is_none()
+        .then_some([major, minor, patch, revision])
+}
+
+#[test]
+fn updater_orders_windows_revisions_and_cargo_patches() {
+    let version = |input| version_parts(input).unwrap();
+    assert!(version("0.2.21") < version("0.2.21.1"));
+    assert!(version("0.2.21.1") < version("0.2.21.10"));
+    assert!(version("0.2.21.10") < version("0.2.22"));
+    assert!(version_parts("0.2.21.01").is_none());
+    assert!(version_parts("0.2.21.1.0").is_none());
 }
 
 fn asset_name(version: &str) -> String {
@@ -88,7 +102,7 @@ fn valid_digest(digest: &str) -> bool {
 
 fn client() -> Result<Client> {
     Ok(Client::builder()
-        .user_agent(concat!("YandexMusicRust/", env!("CARGO_PKG_VERSION")))
+        .user_agent(concat!("YandexMusicRust/", env!("APP_VERSION")))
         .connect_timeout(Duration::from_secs(8))
         .timeout(Duration::from_secs(150))
         .redirect(Policy::custom(|attempt| {
@@ -154,7 +168,7 @@ pub fn check() -> Result<Option<Update>> {
         return Ok(None);
     };
     let current =
-        version_parts(env!("CARGO_PKG_VERSION")).context("Не удалось определить версию плеера")?;
+        version_parts(env!("APP_VERSION")).context("Не удалось определить версию плеера")?;
     if latest <= current || release.draft || release.prerelease {
         return Ok(None);
     }

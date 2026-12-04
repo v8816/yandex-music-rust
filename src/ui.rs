@@ -898,7 +898,7 @@ impl App {
             card().show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.heading("Обновления");
-                ui.label(format!("Версия {}", env!("CARGO_PKG_VERSION")));
+                ui.label(format!("Версия {}", env!("APP_VERSION")));
                 let busy = matches!(
                     self.updates,
                     UpdateUi::Checking(..) | UpdateUi::Installing(..)
@@ -977,14 +977,24 @@ impl App {
                     });
                     if busy {
                         ui.label("Проверка…");
-                    } else if !self.uncensored_error.is_empty() {
-                        ui.label(format!("Ошибка UnCensored. {}", self.uncensored_error));
                     } else {
-                        if let Some(count) = s.uncensored_count {
-                            ui.label(format!("Проверенный каталог · {count} записей"));
+                        if !self.uncensored_error.is_empty() {
+                            ui.label(format!("Ошибка UnCensored. {}", self.uncensored_error));
                         }
-                        if let Some(count) = s.uncensored_archive_count {
-                            ui.label(format!("Архив FckCensorData · {count} треков в индексе"));
+                        for (label, status) in [
+                            ("Проверенный каталог", &s.uncensored_verified),
+                            ("Архив FckCensorData", &s.uncensored_archive),
+                        ] {
+                            match status {
+                                Some(Ok(count)) => {
+                                    ui.label(format!("{label} · {count} записей в индексе"));
+                                }
+                                Some(Err(error)) => {
+                                    ui.label(format!("{label} · нет доступа"))
+                                        .on_hover_text(error);
+                                }
+                                None => {}
+                            }
                         }
                     }
                     ui.hyperlink_to("Проект Iakovyt на GitHub", crate::uncensored::PROJECT);
