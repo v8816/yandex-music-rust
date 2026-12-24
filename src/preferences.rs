@@ -1,4 +1,24 @@
 use serde::{Deserialize, Serialize};
+use std::{io::Write, path::PathBuf};
+
+pub(crate) fn data_dir() -> PathBuf {
+    #[cfg(target_os = "macos")]
+    let base = std::env::home_dir().map(|home| home.join("Library/Application Support"));
+    #[cfg(not(target_os = "macos"))]
+    let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+    base.unwrap_or_else(std::env::temp_dir)
+        .join("YandexMusicRust")
+}
+
+pub(crate) fn save_json(name: &str, value: &impl Serialize) -> anyhow::Result<()> {
+    let dir = data_dir();
+    std::fs::create_dir_all(&dir)?;
+    let mut file = tempfile::NamedTempFile::new_in(&dir)?;
+    file.write_all(&serde_json::to_vec(value)?)?;
+    file.persist(dir.join(name))?;
+    Ok(())
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RpcSettings {
@@ -18,15 +38,8 @@ impl Default for RpcSettings {
     }
 }
 impl RpcSettings {
-    fn path() -> std::path::PathBuf {
-        std::env::var_os("LOCALAPPDATA")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(std::env::temp_dir)
-            .join("YandexMusicRust")
-            .join("rpc.json")
-    }
     pub fn load() -> Self {
-        std::fs::read(Self::path())
+        std::fs::read(data_dir().join("rpc.json"))
             .ok()
             .and_then(|b| serde_json::from_slice::<Self>(&b).ok())
             .filter(|s| s.validate().is_ok())
@@ -42,10 +55,7 @@ impl RpcSettings {
         Ok(())
     }
     pub fn save(&self) -> anyhow::Result<()> {
-        let path = Self::path();
-        std::fs::create_dir_all(path.parent().unwrap())?;
-        std::fs::write(path, serde_json::to_vec(self)?)?;
-        Ok(())
+        save_json("rpc.json", self)
     }
     pub fn display_name(&self, artist: &str, title: &str) -> String {
         match self.title.as_str() {

@@ -1,3 +1,4 @@
+use crate::preferences::{data_dir, save_json};
 use anyhow::{Result, ensure};
 use reqwest::{
     Url,
@@ -5,12 +6,7 @@ use reqwest::{
     redirect::Policy,
 };
 use serde::{Deserialize, Serialize};
-use std::{
-    collections::HashMap,
-    io::{Read, Write},
-    path::PathBuf,
-    time::Duration,
-};
+use std::{collections::HashMap, io::Read, time::Duration};
 
 pub const PROJECT: &str = "https://github.com/Iakovyt/Yandex-Music-UnCensored";
 const DATA: &str =
@@ -46,13 +42,6 @@ impl Default for Settings {
     }
 }
 
-fn data_dir() -> PathBuf {
-    std::env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir)
-        .join("YandexMusicRust")
-}
-
 impl Settings {
     pub fn load() -> Self {
         std::fs::read(data_dir().join("uncensored.json"))
@@ -62,12 +51,7 @@ impl Settings {
     }
 
     pub fn save(self) -> Result<()> {
-        let dir = data_dir();
-        std::fs::create_dir_all(&dir)?;
-        let mut file = tempfile::NamedTempFile::new_in(&dir)?;
-        file.write_all(&serde_json::to_vec(&self)?)?;
-        file.persist(dir.join("uncensored.json"))?;
-        Ok(())
+        save_json("uncensored.json", &self)
     }
 }
 
@@ -290,7 +274,7 @@ mod tests {
     #[test]
     fn archive_loads_when_verified_catalog_returns_404() {
         use std::{
-            io::{BufRead, BufReader},
+            io::{BufRead, BufReader, Write},
             net::TcpListener,
         };
 
